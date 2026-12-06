@@ -1,0 +1,10 @@
+// Code-signing settings.
+//
+// The defaults below are generic so the project can be shared publicly.
+// To build on your own iPhone, copy Local.xcconfig.example to Local.xcconfig
+// (git-ignored) and put your Apple Team ID and a unique bundle id there.
+
+DEVELOPMENT_TEAM =
+PRODUCT_BUNDLE_IDENTIFIER = com.example.ktmnav
+
+#include? "Local.xcconfig"

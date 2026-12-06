@@ -1,0 +1,12 @@
+# Personal signing settings (Team ID, bundle id)
+Config/Local.xcconfig
+
+# Xcode per-user state (contains your macOS username)
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+DerivedData/
+build/
+
+# macOS
+.DS_Store
