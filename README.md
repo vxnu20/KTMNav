@@ -1,4 +1,8 @@
-# KTM Nav for iOS
+<p align="center">
+  <img src="KTMNav/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="128" height="128" alt="KTM Nav app icon">
+</p>
+
+<h1 align="center">KTM Nav for iOS</h1>
 
 Turn-by-turn directions on the Gen-3 KTM / Husqvarna TFT dash (e.g. 390 Duke Gen-3), from an iPhone.
 
