@@ -4,6 +4,7 @@ import SwiftUI
 struct KTMNavApp: App {
     @StateObject private var bike = BikeConnection()
     @StateObject private var nav = NavigationEngine()
+    @StateObject private var savedRoutes = SavedRoutesStore()
     @AppStorage(AppTheme.storageKey) private var theme: AppTheme = .system
 
     var body: some Scene {
@@ -11,6 +12,7 @@ struct KTMNavApp: App {
             RootView()
                 .environmentObject(bike)
                 .environmentObject(nav)
+                .environmentObject(savedRoutes)
                 .onAppear {
                     nav.attach(bike: bike)
                     nav.requestLocation()

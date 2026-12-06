@@ -28,6 +28,8 @@ final class NavigationEngine: NSObject, ObservableObject {
     @Published private(set) var routeOptions: [MKRoute] = []
     @Published var selectedOption = 0
     var isChoosingRoute: Bool { !routeOptions.isEmpty && !isNavigating }
+    /// Set when the options were requested for a saved route (shown in the panel).
+    @Published private(set) var openedSavedRoute: SavedRoute?
 
     /// Simulator speed in m/s (~43 km/h).
     var simulationSpeed: Double = 12
@@ -44,6 +46,8 @@ final class NavigationEngine: NSObject, ObservableObject {
     private var simTimer: Timer?
     private var simAlong: Double = 0
     private var arrivalWork: DispatchWorkItem?
+    /// Path of a saved route being reopened: used to preselect the closest fresh option.
+    private var preferredPath: [CLLocationCoordinate2D]?
 
     private let offRouteMetres: Double = 50
     private let arriveMetres: Double = 25
@@ -78,6 +82,16 @@ final class NavigationEngine: NSObject, ObservableObject {
         calculateRoute(isReroute: false)
     }
 
+    /// Reopen a saved route: fetch fresh options from here and preselect the one
+    /// that best follows the saved path (Apple Maps can't replay an exact path).
+    func navigate(to saved: SavedRoute) {
+        stop()
+        openedSavedRoute = saved
+        preferredPath = saved.pathCoordinates
+        destination = saved.mapItem
+        calculateRoute(isReroute: false)
+    }
+
     func startNavigation() {
         guard routeOptions.indices.contains(selectedOption) else { return }
         apply(routeOptions[selectedOption])
@@ -92,6 +106,8 @@ final class NavigationEngine: NSObject, ObservableObject {
         isCalculating = false
         routeOptions = []
         selectedOption = 0
+        openedSavedRoute = nil
+        preferredPath = nil
         route = nil
         track = nil
         destination = nil
@@ -133,7 +149,12 @@ final class NavigationEngine: NSObject, ObservableObject {
                 self.apply(best)
             } else {
                 AppLog.log("Nav", "\(routes.count) route option(s)")
-                self.selectedOption = 0
+                if let path = self.preferredPath {
+                    self.selectedOption = RouteMatcher.bestMatch(for: path, in: routes)
+                    AppLog.log("Nav", "Saved route matched to option \(self.selectedOption + 1)")
+                } else {
+                    self.selectedOption = 0
+                }
                 self.routeOptions = routes
             }
         }

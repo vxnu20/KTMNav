@@ -5,6 +5,8 @@ import CoreLocation
 struct HomeView: View {
     @EnvironmentObject var bike: BikeConnection
     @EnvironmentObject var nav: NavigationEngine
+    @EnvironmentObject var saved: SavedRoutesStore
+    @State private var showRide = false
 
     var body: some View {
         ScrollView {
@@ -40,6 +42,34 @@ struct HomeView: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.roundedRectangle(radius: 16))
 
+                if let last = saved.lastSaved, !nav.isNavigating {
+                    LastSavedRouteCard(route: last) {
+                        nav.navigate(to: last)
+                        showRide = true
+                    }
+                }
+
+                NavigationLink {
+                    SavedRoutesView()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "bookmark")
+                            .frame(width: 28)
+                            .foregroundStyle(.orange)
+                        Text("Saved Routes")
+                        Spacer()
+                        Text("\(saved.routes.count)").foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.bold())
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 14)
+                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
                 if !bike.isAuthenticated {
                     Text("You can navigate without the bike. Directions appear on the dash once it connects.")
                         .font(.footnote)
@@ -50,6 +80,7 @@ struct HomeView: View {
             .padding()
         }
         .navigationTitle("KTM Nav")
+        .navigationDestination(isPresented: $showRide) { RideView() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink { SettingsView() } label: { Image(systemName: "gearshape") }

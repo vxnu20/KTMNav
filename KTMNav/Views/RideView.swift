@@ -87,10 +87,10 @@ struct RideView: View {
             Text(nav.errorMessage ?? "")
         }
         .onChange(of: nav.routeOptions.count) { _, count in
-            guard count > 0 else { return }
-            let rect = nav.routeOptions.map(\.polyline.boundingMapRect).reduce(MKMapRect.null) { $0.union($1) }
-            let padX = rect.size.width * 0.15, padY = rect.size.height * 0.35
-            camera = .rect(rect.insetBy(dx: -padX, dy: -padY))
+            if count > 0 { fitRouteOptions() }
+        }
+        .onAppear {
+            if nav.isChoosingRoute { fitRouteOptions() }
         }
         .onChange(of: nav.isNavigating) { _, navigating in
             if navigating { camera = .userLocation(followsHeading: true, fallback: .automatic) }
@@ -104,6 +104,13 @@ struct RideView: View {
             guard nav.isSimulating, let p else { return }
             camera = .camera(MapCamera(centerCoordinate: p.coordinate, distance: 1200, heading: max(p.course, 0)))
         }
+    }
+
+    private func fitRouteOptions() {
+        let rect = nav.routeOptions.map(\.polyline.boundingMapRect).reduce(MKMapRect.null) { $0.union($1) }
+        guard !rect.isNull else { return }
+        let padX = rect.size.width * 0.15, padY = rect.size.height * 0.35
+        camera = .rect(rect.insetBy(dx: -padX, dy: -padY))
     }
 
     @ViewBuilder private var bottomBar: some View {
@@ -208,15 +215,32 @@ struct BikeStatusPill: View {
 
 struct RouteOptionsPanel: View {
     @EnvironmentObject var nav: NavigationEngine
+    @EnvironmentObject var saved: SavedRoutesStore
+    @State private var showSaveAlert = false
+    @State private var saveName = ""
+
+    private var selectedRoute: MKRoute? {
+        nav.routeOptions.indices.contains(nav.selectedOption) ? nav.routeOptions[nav.selectedOption] : nil
+    }
+    private var destinationName: String { nav.destination?.name ?? "Destination" }
+    private var isSaved: Bool {
+        selectedRoute.map { saved.contains(route: $0, destinationName: destinationName) } ?? false
+    }
 
     var body: some View {
         VStack(spacing: 10) {
-            HStack {
-                Text("\(nav.routeOptions.count) route\(nav.routeOptions.count == 1 ? "" : "s") to \(nav.destination?.name ?? "destination")")
+            VStack(alignment: .leading, spacing: 2) {
+                if let opened = nav.openedSavedRoute {
+                    Label(opened.name, systemImage: "bookmark.fill")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+                Text("\(nav.routeOptions.count) route\(nav.routeOptions.count == 1 ? "" : "s") to \(destinationName)")
                     .font(.headline)
                     .lineLimit(1)
-                Spacer()
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { item in
@@ -234,6 +258,14 @@ struct RouteOptionsPanel: View {
                 Button("Cancel") { nav.stop() }
                     .buttonStyle(.bordered)
                 Button {
+                    saveName = nav.openedSavedRoute?.name ?? destinationName
+                    showSaveAlert = true
+                } label: {
+                    Label(isSaved ? "Saved" : "Save", systemImage: isSaved ? "bookmark.fill" : "bookmark")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isSaved || selectedRoute == nil)
+                Button {
                     nav.startNavigation()
                 } label: {
                     Label("Start", systemImage: "location.north.fill")
@@ -245,6 +277,22 @@ struct RouteOptionsPanel: View {
         }
         .padding()
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .alert("Save route", isPresented: $showSaveAlert) {
+            TextField("Name", text: $saveName)
+                .textInputAutocapitalization(.words)
+            Button("Save") { save() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Saves the selected route to \(destinationName) so you can start it again from Home.")
+        }
+    }
+
+    private func save() {
+        guard let route = selectedRoute else { return }
+        let trimmed = saveName.trimmingCharacters(in: .whitespacesAndNewlines)
+        saved.add(SavedRoute(name: trimmed.isEmpty ? destinationName : trimmed,
+                             destinationName: destinationName, route: route))
+        AppLog.log("Routes", "Saved route \"\(trimmed)\" via \(route.name)")
     }
 }
 
