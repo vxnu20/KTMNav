@@ -3,6 +3,7 @@ import MapKit
 
 /// Destination search using Apple's local search autocomplete.
 struct SearchView: View {
+    var title = "Where to?"
     let onPick: (MKMapItem) -> Void
 
     @EnvironmentObject var nav: NavigationEngine
@@ -32,7 +33,7 @@ struct SearchView: View {
                 }
             }
             .searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always))
-            .navigationTitle("Where to?")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

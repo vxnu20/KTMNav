@@ -12,6 +12,8 @@ struct RouteTrack {
         let instruction: String
         let road: String
         let icon: UInt8
+        /// Set when this is the arrival at an intermediate stop: index into the trip's stops.
+        var stopIndex: Int? = nil
     }
 
     let coords: [CLLocationCoordinate2D]
@@ -21,36 +23,59 @@ struct RouteTrack {
 
     var total: Double { cumulative.last ?? 0 }
 
-    init(route: MKRoute, leftHandTraffic: Bool) {
-        var coords: [CLLocationCoordinate2D] = []
-        var stepStarts: [(index: Int, step: MKRoute.Step)] = []
-
-        for step in route.steps {
-            let pts = step.polyline.coordinates
-            guard !pts.isEmpty else { continue }
-            var startIndex = coords.count
-            if let last = coords.last, let first = pts.first, Self.metres(last, first) < 0.5 {
-                startIndex = coords.count - 1
-                coords.append(contentsOf: pts.dropFirst())
-            } else {
-                coords.append(contentsOf: pts)
-            }
-            stepStarts.append((startIndex, step))
+    /// `legs` run from the rider to the destination. `stops` names the end of every
+    /// leg except the last (the intermediate stops, with their index in the trip).
+    init(legs: [MKRoute], stops: [(index: Int, name: String)], leftHandTraffic: Bool) {
+        struct StepStart {
+            let index: Int
+            let step: MKRoute.Step
+            let leg: Int
+            let firstInLeg: Bool
+            let lastInLeg: Bool
         }
-        if coords.isEmpty { coords = route.polyline.coordinates }
+        var coords: [CLLocationCoordinate2D] = []
+        var stepStarts: [StepStart] = []
+        var legEnd: [Int] = []   // coordinate index where each leg ends
+
+        for (l, leg) in legs.enumerated() {
+            let steps = leg.steps
+            for (n, step) in steps.enumerated() {
+                let pts = step.polyline.coordinates
+                guard !pts.isEmpty else { continue }
+                var startIndex = coords.count
+                if let last = coords.last, let first = pts.first, Self.metres(last, first) < 0.5 {
+                    startIndex = coords.count - 1
+                    coords.append(contentsOf: pts.dropFirst())
+                } else {
+                    coords.append(contentsOf: pts)
+                }
+                stepStarts.append(StepStart(index: startIndex, step: step, leg: l,
+                                            firstInLeg: n == 0, lastInLeg: n == steps.count - 1))
+            }
+            legEnd.append(max(coords.count - 1, 0))
+        }
+        if coords.isEmpty {
+            coords = legs.flatMap { $0.polyline.coordinates }
+            legEnd = legs.isEmpty ? [] : [max(coords.count - 1, 0)]
+        }
 
         var cum = [0.0]
         for i in 1..<max(coords.count, 1) { cum.append(cum[i - 1] + Self.metres(coords[i - 1], coords[i])) }
         let total = cum.last ?? 0
+        let lastLeg = legs.count - 1
 
         var maneuvers: [Maneuver] = []
         for (n, entry) in stepStarts.enumerated() {
             let text = entry.step.instructions.trimmingCharacters(in: .whitespaces)
-            // Step 0 is the departure ("" or "Proceed to ..."): not a maneuver to show.
-            if n == 0 { continue }
+            // A leg's first step is the departure ("" or "Proceed to ..."): not a maneuver to show.
+            if n == 0 || entry.firstInLeg { continue }
             if text.isEmpty { continue }
             let along = cum[min(entry.index, cum.count - 1)]
-            let isFinal = n == stepStarts.count - 1 && total - along < 30
+            let legEndAlong = cum[min(legEnd[min(entry.leg, legEnd.count - 1)], cum.count - 1)]
+            let endsLeg = entry.lastInLeg && legEndAlong - along < 30
+            // Apple's "arrive" step of an intermediate leg: replaced by the stop maneuver below.
+            if endsLeg && entry.leg < lastLeg { continue }
+            let isFinal = endsLeg && entry.leg == lastLeg
             let angle = Self.turnAngle(coords: coords, cumulative: cum, at: entry.index)
             maneuvers.append(Maneuver(
                 along: along,
@@ -59,7 +84,16 @@ struct RouteTrack {
                 icon: ManeuverMapper.icon(instruction: text, turnAngle: angle, isFinal: isFinal, leftHandTraffic: leftHandTraffic)
             ))
         }
-        if maneuvers.last.map({ total - $0.along > 30 }) ?? true {
+        // One maneuver at the end of every intermediate leg: arriving at that stop.
+        for (l, stop) in zip(0..<max(lastLeg, 0), stops) where l < legEnd.count {
+            maneuvers.append(Maneuver(along: cum[min(legEnd[l], cum.count - 1)],
+                                      instruction: "Arrive at \(stop.name)",
+                                      road: stop.name,
+                                      icon: BccuProtocol.TurnIcon.end.rawValue,
+                                      stopIndex: stop.index))
+        }
+        maneuvers.sort { $0.along < $1.along }
+        if maneuvers.last.map({ total - $0.along > 30 || $0.stopIndex != nil }) ?? true {
             maneuvers.append(Maneuver(along: total, instruction: "Arrive at destination",
                                       road: "Destination", icon: BccuProtocol.TurnIcon.end.rawValue))
         }
@@ -67,7 +101,7 @@ struct RouteTrack {
         self.coords = coords
         self.cumulative = cum
         self.maneuvers = maneuvers
-        self.expectedTravelTime = route.expectedTravelTime
+        self.expectedTravelTime = legs.reduce(0) { $0 + $1.expectedTravelTime }
     }
 
     // MARK: Projection

@@ -104,6 +104,7 @@ struct SavedRouteRow: View {
     private var details: String {
         var parts = [DashFormatter.remaining(route.distance), RouteText.duration(route.expectedTravelTime)]
         if !route.via.isEmpty { parts.append("via \(route.via)") }
+        if route.stopCount > 0 { parts.append("\(route.stopCount) stop\(route.stopCount == 1 ? "" : "s")") }
         return parts.joined(separator: " · ")
     }
 }

@@ -21,21 +21,23 @@ struct RideView: View {
             Map(position: $camera) {
                 UserAnnotation()
                 if let route = nav.route {
-                    MapPolyline(route.polyline)
-                        .stroke(.orange, lineWidth: 7)
+                    ForEach(Array(route.polylines.enumerated()), id: \.offset) { leg in
+                        MapPolyline(leg.element)
+                            .stroke(.orange, lineWidth: 7)
+                    }
                 }
                 if nav.isChoosingRoute {
                     // Unselected first so the selected route draws on top.
-                    ForEach(Array(nav.routeOptions.enumerated()).filter { $0.offset != nav.selectedOption }, id: \.offset) { item in
-                        MapPolyline(item.element.polyline)
+                    ForEach(optionLines(selected: false)) { line in
+                        MapPolyline(line.polyline)
                             .stroke(.gray.opacity(0.8), lineWidth: 6)
                     }
-                    if nav.routeOptions.indices.contains(nav.selectedOption) {
-                        MapPolyline(nav.routeOptions[nav.selectedOption].polyline)
+                    ForEach(optionLines(selected: true)) { line in
+                        MapPolyline(line.polyline)
                             .stroke(.orange, lineWidth: 8)
                     }
                     ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { item in
-                        Annotation("", coordinate: item.element.polyline.midpoint) {
+                        Annotation("", coordinate: item.element.labelCoordinate) {
                             Button { nav.selectedOption = item.offset } label: {
                                 Text(RouteText.duration(item.element.expectedTravelTime))
                                     .font(.caption.bold())
@@ -48,6 +50,12 @@ struct RideView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                }
+                ForEach(Array(nav.stops.enumerated()), id: \.offset) { item in
+                    Marker(item.element.name ?? "Stop \(item.offset + 1)",
+                           monogram: Text("\(item.offset + 1)"),
+                           coordinate: item.element.placemark.coordinate)
+                        .tint(nav.isNavigating && item.offset < nav.nextStopIndex ? .gray : .blue)
                 }
                 if let dest = nav.destination {
                     Marker(dest.name ?? "Destination", systemImage: "flag.checkered", coordinate: dest.placemark.coordinate)
@@ -187,8 +195,24 @@ struct RideView: View {
         }
     }
 
+    private struct OptionLine: Identifiable {
+        let id: String
+        let polyline: MKPolyline
+    }
+
+    /// Every leg of the selected (or of every unselected) route option.
+    private func optionLines(selected: Bool) -> [OptionLine] {
+        nav.routeOptions.enumerated()
+            .filter { ($0.offset == nav.selectedOption) == selected }
+            .flatMap { option in
+                option.element.polylines.enumerated().map {
+                    OptionLine(id: "\(option.offset)-\($0.offset)", polyline: $0.element)
+                }
+            }
+    }
+
     private func fitRouteOptions() {
-        let rect = nav.routeOptions.map(\.polyline.boundingMapRect).reduce(MKMapRect.null) { $0.union($1) }
+        let rect = nav.routeOptions.map(\.boundingMapRect).reduce(MKMapRect.null) { $0.union($1) }
         guard !rect.isNull else { return }
         let padX = rect.size.width * 0.15, padY = rect.size.height * 0.35
         camera = .rect(rect.insetBy(dx: -padX, dy: -padY))
@@ -198,19 +222,44 @@ struct RideView: View {
         if nav.isChoosingRoute {
             RouteOptionsPanel()
         } else if nav.isNavigating {
-            HStack(spacing: 16) {
-                VStack(alignment: .leading) {
-                    Text(nav.eta.map { DashFormatter.eta($0) } ?? "--")
-                        .font(.title2.bold())
-                    Text(DashFormatter.remaining(nav.remaining))
-                        .foregroundStyle(.secondary)
+            VStack(spacing: 10) {
+                if let stop = nav.nextStop {
+                    HStack(spacing: 8) {
+                        Image(systemName: "\(nav.nextStopIndex + 1).circle.fill")
+                            .foregroundStyle(.blue)
+                            .font(.title3)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Next stop").font(.caption).foregroundStyle(.secondary)
+                            Text(stop.name ?? "Stop \(nav.nextStopIndex + 1)")
+                                .font(.subheadline.bold())
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        if let d = nav.distanceToNextStop {
+                            Text(DashFormatter.remaining(d))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Skip") { nav.skipNextStop() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    Divider()
                 }
-                Spacer()
-                Button(role: .destructive) { nav.stop() } label: {
-                    Text("End").bold().frame(minWidth: 50)
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading) {
+                        Text(nav.eta.map { DashFormatter.eta($0) } ?? "--")
+                            .font(.title2.bold())
+                        Text(DashFormatter.remaining(nav.remaining))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) { nav.stop() } label: {
+                        Text("End").bold().frame(minWidth: 50)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
             }
             .padding()
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
@@ -292,13 +341,15 @@ struct RouteOptionsPanel: View {
     @EnvironmentObject var saved: SavedRoutesStore
     @State private var showSaveAlert = false
     @State private var saveName = ""
+    @State private var showAddStop = false
+    @State private var showEditStops = false
 
-    private var selectedRoute: MKRoute? {
+    private var selectedRoute: TripRoute? {
         nav.routeOptions.indices.contains(nav.selectedOption) ? nav.routeOptions[nav.selectedOption] : nil
     }
     private var destinationName: String { nav.destination?.name ?? "Destination" }
     private var isSaved: Bool {
-        selectedRoute.map { saved.contains(route: $0, destinationName: destinationName) } ?? false
+        selectedRoute.map { saved.contains(route: $0, destinationName: destinationName, stopCount: nav.stops.count) } ?? false
     }
 
     var body: some View {
@@ -315,6 +366,7 @@ struct RouteOptionsPanel: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            stopsBar
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { item in
@@ -359,19 +411,88 @@ struct RouteOptionsPanel: View {
         } message: {
             Text("Saves the selected route to \(destinationName) so you can start it again from Home.")
         }
+        .sheet(isPresented: $showAddStop) {
+            SearchView(title: "Add a stop") { item in
+                showAddStop = false
+                nav.addStop(item)
+            }
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: $showEditStops) {
+            EditStopsView()
+                .presentationDetents([.medium, .large])
+        }
+    }
+
+    /// Stops on the way: add one, or reorder / remove them.
+    private var stopsBar: some View {
+        HStack(spacing: 8) {
+            if nav.stops.isEmpty {
+                Text("No stops").font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                Button { showEditStops = true } label: {
+                    Label("\(nav.stops.count) stop\(nav.stops.count == 1 ? "" : "s")", systemImage: "mappin.and.ellipse")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            Spacer()
+            Button { showAddStop = true } label: {
+                Label("Add stop", systemImage: "plus")
+                    .font(.subheadline)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
     }
 
     private func save() {
         guard let route = selectedRoute else { return }
         let trimmed = saveName.trimmingCharacters(in: .whitespacesAndNewlines)
         saved.add(SavedRoute(name: trimmed.isEmpty ? destinationName : trimmed,
-                             destinationName: destinationName, route: route))
+                             destinationName: destinationName, route: route, stops: nav.stops))
         AppLog.log("Routes", "Saved route \"\(trimmed)\" via \(route.name)")
     }
 }
 
+/// Reorder (drag) and remove (swipe) the planned stops.
+struct EditStopsView: View {
+    @EnvironmentObject var nav: NavigationEngine
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(nav.stops.enumerated()), id: \.offset) { item in
+                    Label {
+                        Text(item.element.name ?? "Stop \(item.offset + 1)")
+                    } icon: {
+                        Image(systemName: "\(item.offset + 1).circle.fill").foregroundStyle(.blue)
+                    }
+                }
+                .onMove { nav.moveStops(from: $0, to: $1) }
+                .onDelete { nav.removeStops(at: $0) }
+                if let dest = nav.destination {
+                    Label(dest.name ?? "Destination", systemImage: "flag.checkered")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("Stops")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .onChange(of: nav.stops.count) { _, count in
+                if count == 0 { dismiss() }
+            }
+        }
+    }
+}
+
 struct RouteOptionRow: View {
-    let route: MKRoute
+    let route: TripRoute
     let index: Int
     let fastest: Bool
     let selected: Bool

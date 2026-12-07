@@ -17,6 +17,24 @@ struct SavedRoute: Codable, Identifiable, Equatable {
     /// Route path as [latitude, longitude] pairs, thinned to roughly every 30 m.
     var path: [[Double]]
     var savedAt: Date
+    /// Stops between start and destination, in order. Optional so routes saved
+    /// before stops existed still load.
+    var stops: [SavedStop]?
+
+    struct SavedStop: Codable, Equatable {
+        var name: String
+        var latitude: Double
+        var longitude: Double
+
+        var mapItem: MKMapItem {
+            let item = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude)))
+            item.name = name
+            return item
+        }
+    }
+
+    var stopItems: [MKMapItem] { (stops ?? []).map(\.mapItem) }
+    var stopCount: Int { stops?.count ?? 0 }
 
     var destination: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: destinationLatitude, longitude: destinationLongitude)
@@ -32,8 +50,8 @@ struct SavedRoute: Codable, Identifiable, Equatable {
         return item
     }
 
-    init(name: String, destinationName: String, route: MKRoute) {
-        let dest = route.polyline.coordinates.last ?? route.polyline.coordinate
+    init(name: String, destinationName: String, route: TripRoute, stops: [MKMapItem]) {
+        let dest = route.coordinates.last ?? route.legs.last?.polyline.coordinate ?? kCLLocationCoordinate2DInvalid
         self.name = name
         self.destinationName = destinationName
         self.destinationLatitude = dest.latitude
@@ -41,8 +59,13 @@ struct SavedRoute: Codable, Identifiable, Equatable {
         self.via = route.name
         self.distance = route.distance
         self.expectedTravelTime = route.expectedTravelTime
-        self.path = RouteMatcher.thin(route.polyline.coordinates).map { [$0.latitude, $0.longitude] }
+        self.path = RouteMatcher.thin(route.coordinates).map { [$0.latitude, $0.longitude] }
         self.savedAt = Date()
+        self.stops = stops.isEmpty ? nil : stops.enumerated().map { i, item in
+            SavedStop(name: item.name ?? "Stop \(i + 1)",
+                      latitude: item.placemark.coordinate.latitude,
+                      longitude: item.placemark.coordinate.longitude)
+        }
     }
 }
 
@@ -83,9 +106,10 @@ final class SavedRoutesStore: ObservableObject {
     }
 
     /// True when this exact route option to this destination is already saved.
-    func contains(route: MKRoute, destinationName: String) -> Bool {
+    func contains(route: TripRoute, destinationName: String, stopCount: Int) -> Bool {
         routes.contains {
             $0.destinationName == destinationName && $0.via == route.name
+                && $0.stopCount == stopCount
                 && abs($0.distance - route.distance) < 200
         }
     }
@@ -147,9 +171,9 @@ enum RouteMatcher {
     }
 
     /// Index of the candidate route that best follows the saved path.
-    static func bestMatch(for saved: [CLLocationCoordinate2D], in routes: [MKRoute]) -> Int {
+    static func bestMatch(for saved: [CLLocationCoordinate2D], in routes: [TripRoute]) -> Int {
         guard routes.count > 1, !saved.isEmpty else { return 0 }
-        let scores = routes.map { overlap(saved: saved, candidate: $0.polyline.coordinates) }
+        let scores = routes.map { overlap(saved: saved, candidate: $0.coordinates) }
         return scores.indices.max { scores[$0] < scores[$1] } ?? 0
     }
 }

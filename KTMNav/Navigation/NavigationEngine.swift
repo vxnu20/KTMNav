@@ -3,8 +3,8 @@ import CoreLocation
 import MapKit
 
 /// Turn-by-turn engine on Apple Maps routing (MapKit, no API key): computes a
-/// route, tracks the rider along it from GPS, reroutes when off course, and
-/// feeds the dash through `BikeConnection.show(_:)`.
+/// route (leg by leg when there are stops), tracks the rider along it from GPS,
+/// reroutes when off course, and feeds the dash through `BikeConnection.show(_:)`.
 final class NavigationEngine: NSObject, ObservableObject {
 
     // MARK: Published UI state
@@ -14,8 +14,15 @@ final class NavigationEngine: NSObject, ObservableObject {
     /// Compass heading (true north, else magnetic), only updated while navigating.
     /// The map uses it only when GPS has no course (stopped or very slow).
     @Published private(set) var compassHeading: Double?
-    @Published private(set) var route: MKRoute?
+    @Published private(set) var route: TripRoute?
     @Published private(set) var destination: MKMapItem?
+    /// Stops between here and the destination, in order.
+    @Published private(set) var stops: [MKMapItem] = []
+    /// Index into `stops` of the first stop not reached yet (== stops.count once all are done).
+    @Published private(set) var nextStopIndex = 0
+    /// Distance along the route to the next stop, while navigating.
+    @Published private(set) var distanceToNextStop: Double?
+    var nextStop: MKMapItem? { stops.indices.contains(nextStopIndex) ? stops[nextStopIndex] : nil }
     @Published private(set) var isNavigating = false
     @Published private(set) var isCalculating = false
     @Published private(set) var nextInstruction = ""
@@ -27,7 +34,7 @@ final class NavigationEngine: NSObject, ObservableObject {
     @Published var errorMessage: String?
 
     /// Alternatives offered before starting; the rider picks one.
-    @Published private(set) var routeOptions: [MKRoute] = []
+    @Published private(set) var routeOptions: [TripRoute] = []
     @Published var selectedOption = 0
     var isChoosingRoute: Bool { !routeOptions.isEmpty && !isNavigating }
     /// Set when the options were requested for a saved route (shown in the panel).
@@ -53,6 +60,17 @@ final class NavigationEngine: NSObject, ObservableObject {
     private var arrivalWork: DispatchWorkItem?
     /// Path of a saved route being reopened: used to preselect the closest fresh option.
     private var preferredPath: [CLLocationCoordinate2D]?
+    /// Identifies the latest routing request; older results are dropped.
+    private var routingToken = UUID()
+    /// The stop just reached and where: the dash stays on "Stop N reached" until the
+    /// rider rides away, so someone parked at the stop doesn't see the next leg yet.
+    private var heldStop: (index: Int, at: CLLocation)?
+    /// Leave the "reached" hold once this far from where the stop was reached at
+    /// riding speed (or `holdReleaseAnyMetres` at any speed); GPS drift while parked
+    /// stays well below this.
+    private let holdReleaseMetres: Double = 40
+    private let holdReleaseSpeed: Double = 2 // m/s, ~7 km/h
+    private let holdReleaseAnyMetres: Double = 100
 
     private let offRouteMetres: Double = 50
     private let arriveMetres: Double = 25
@@ -101,6 +119,7 @@ final class NavigationEngine: NSObject, ObservableObject {
         stop()
         openedSavedRoute = saved
         preferredPath = saved.pathCoordinates
+        stops = saved.stopItems
         destination = saved.mapItem
         calculateRoute(isReroute: false)
     }
@@ -123,6 +142,11 @@ final class NavigationEngine: NSObject, ObservableObject {
         route = nil
         track = nil
         destination = nil
+        stops = []
+        nextStopIndex = 0
+        distanceToNextStop = nil
+        routingToken = UUID() // drop any routing still in flight
+        heldStop = nil
         arrived = false
         lastSegment = nil
         resetTarget()
@@ -132,6 +156,69 @@ final class NavigationEngine: NSObject, ObservableObject {
         if wasGuiding { bike?.show(nil) }
     }
 
+    // MARK: Stops
+
+    /// Add a stop before the destination (while choosing a route) and re-plan.
+    func addStop(_ item: MKMapItem) {
+        stops.append(item)
+        replan()
+    }
+
+    func removeStops(at offsets: IndexSet) {
+        for i in offsets.sorted(by: >) where stops.indices.contains(i) { stops.remove(at: i) }
+        replan()
+    }
+
+    func moveStops(from offsets: IndexSet, to destinationIndex: Int) {
+        let moving = offsets.sorted().filter { stops.indices.contains($0) }.map { stops[$0] }
+        var rest = stops.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
+        let insertAt = min(destinationIndex - offsets.filter { $0 < destinationIndex }.count, rest.count)
+        rest.insert(contentsOf: moving, at: max(insertAt, 0))
+        stops = rest
+        replan()
+    }
+
+    /// Give up on the next stop mid-ride and route on to the one after (or the destination).
+    func skipNextStop() {
+        guard isNavigating, let stop = nextStop else { return }
+        AppLog.log("Nav", "Skipping stop \(nextStopIndex + 1) \"\(stop.name ?? "")\"")
+        nextStopIndex += 1
+        distanceToNextStop = nil
+        calculateRoute(isReroute: true)
+    }
+
+    private func replan() {
+        guard destination != nil, !isNavigating else { return }
+        routeOptions = []
+        selectedOption = 0
+        preferredPath = nil
+        calculateRoute(isReroute: false)
+    }
+
+    private func reachedStop(_ index: Int, at location: CLLocation) {
+        guard index >= nextStopIndex, stops.indices.contains(index) else { return }
+        nextStopIndex = index + 1
+        distanceToNextStop = nil
+        heldStop = (index, location)
+        AppLog.log("Nav", "Reached stop \(index + 1) \"\(stops[index].name ?? "")\" - holding until the rider moves on")
+        bike?.showBanner("Stop \(index + 1) reached", icon: .waypoint, seconds: 5)
+    }
+
+    /// Dash, phone and Live Activity while held at a reached stop.
+    private func showStopReached(_ index: Int) {
+        let text = "Stop \(index + 1) reached"
+        let name = stops.indices.contains(index) ? (stops[index].name ?? "") : ""
+        nextInstruction = name.isEmpty ? text : "\(text) · \(name)"
+        nextIcon = BccuProtocol.TurnIcon.end.rawValue
+        distanceToNext = 0
+        bike?.show(DashGuidance(icon: BccuProtocol.TurnIcon.end.rawValue, distance: "", road: text,
+                                eta: eta.map(DashFormatter.eta) ?? "",
+                                remaining: DashFormatter.remaining(remaining)))
+        liveActivity.update(liveState(symbol: "flag.checkered", distance: "", instruction: nextInstruction))
+    }
+
+    // MARK: Route calculation
+
     private func calculateRoute(isReroute: Bool) {
         guard let destination else { return }
         guard let from = position else {
@@ -140,12 +227,11 @@ final class NavigationEngine: NSObject, ObservableObject {
         }
         isCalculating = true
         lastReroute = Date()
-        let req = MKDirections.Request()
-        req.source = MKMapItem(placemark: MKPlacemark(coordinate: from.coordinate))
-        req.destination = destination
-        req.transportType = .automobile
-        // Offer choices up front; a reroute mid-ride just takes the best one.
-        req.requestsAlternateRoutes = !isReroute
+        let token = UUID()
+        routingToken = token
+        let firstPending = min(nextStopIndex, stops.count)
+        let pending = Array(stops[firstPending...])
+        let points = [MKMapItem(placemark: MKPlacemark(coordinate: from.coordinate))] + pending + [destination]
         if isReroute {
             // Old-route guidance would be wrong from here on: hold the dash on
             // "Rerouting" until the new route arrives (update() pauses meanwhile).
@@ -158,42 +244,86 @@ final class NavigationEngine: NSObject, ObservableObject {
                                           instruction: "Rerouting…", rerouting: true))
         }
 
-        MKDirections(request: req).calculate { [weak self] response, error in
-            guard let self, self.destination === destination else { return }
+        Task { @MainActor [weak self] in
+            // Offer choices up front (first leg only); a reroute mid-ride takes the best.
+            let legs = await Self.routeLegs(points: points, alternatesForFirstLeg: !isReroute)
+            guard let self, self.routingToken == token else { return }
             self.isCalculating = false
-            guard let routes = response?.routes, let best = routes.first else {
-                if !isReroute {
-                    self.errorMessage = error?.localizedDescription ?? "No route found"
+
+            if let failed = legs.firstIndex(where: { $0.isEmpty }) {
+                let failedStop = firstPending + failed
+                let isStop = failed < pending.count
+                let name = points[failed + 1].name ?? (isStop ? "stop \(failedStop + 1)" : "the destination")
+                AppLog.log("Nav", "!! Routing failed: no route to \(name)")
+                if isReroute { return } // keep the old route; off-route detection retries
+                if isStop {
+                    // Drop the unreachable stop and plan the rest of the trip.
+                    self.stops.remove(at: failedStop)
+                    self.errorMessage = "No route found to \(name). The stop was removed."
+                    self.calculateRoute(isReroute: false)
+                } else {
+                    self.errorMessage = "No route found to \(name)"
                     self.destination = nil // don't keep retrying; the rider can search again
+                    self.stops = []
                 }
-                AppLog.log("Nav", "!! Routing failed: \(error?.localizedDescription ?? "no route")")
                 return
             }
+
+            let laterLegs = legs.dropFirst().map { $0[0] }
+            let options = legs[0].map { TripRoute(legs: [$0] + laterLegs) }
             if isReroute {
-                self.apply(best)
+                self.apply(options[0])
             } else {
-                AppLog.log("Nav", "\(routes.count) route option(s)")
+                AppLog.log("Nav", "\(options.count) route option(s), \(legs.count) leg(s)")
                 if let path = self.preferredPath {
-                    self.selectedOption = RouteMatcher.bestMatch(for: path, in: routes)
+                    self.selectedOption = RouteMatcher.bestMatch(for: path, in: options)
                     AppLog.log("Nav", "Saved route matched to option \(self.selectedOption + 1)")
                 } else {
                     self.selectedOption = 0
                 }
-                self.routeOptions = routes
+                self.routeOptions = options
             }
         }
     }
 
-    private func apply(_ r: MKRoute) {
+    /// Route every leg (point i -> point i+1) at the same time. An empty entry means
+    /// that leg has no route.
+    private static func routeLegs(points: [MKMapItem], alternatesForFirstLeg: Bool) async -> [[MKRoute]] {
+        let requests: [MKDirections.Request] = (0..<(points.count - 1)).map { i in
+            let req = MKDirections.Request()
+            req.source = points[i]
+            req.destination = points[i + 1]
+            req.transportType = .automobile
+            req.requestsAlternateRoutes = alternatesForFirstLeg && i == 0
+            return req
+        }
+        return await withTaskGroup(of: (Int, [MKRoute]).self) { group in
+            for (i, req) in requests.enumerated() {
+                group.addTask {
+                    let routes = (try? await MKDirections(request: req).calculate().routes) ?? []
+                    return (i, routes)
+                }
+            }
+            var out = [[MKRoute]](repeating: [], count: requests.count)
+            for await (i, routes) in group { out[i] = routes }
+            return out
+        }
+    }
+
+    private func apply(_ r: TripRoute) {
         let lht = bike?.leftHandTraffic ?? false
         route = r
-        track = RouteTrack(route: r, leftHandTraffic: lht)
+        let pendingStops = (min(nextStopIndex, stops.count)..<stops.count).map {
+            (index: $0, name: stops[$0].name ?? "Stop \($0 + 1)")
+        }
+        track = RouteTrack(legs: r.legs, stops: pendingStops, leftHandTraffic: lht)
+        heldStop = nil
         lastSegment = nil
         resetTarget()
         offRouteCount = 0
         isNavigating = true
         setBackgroundLocation(true)
-        AppLog.log("Nav", "Route \"\(r.name)\": \(Int(r.distance)) m, \(track?.maneuvers.count ?? 0) maneuvers")
+        AppLog.log("Nav", "Route \"\(r.name)\": \(Int(r.distance)) m, \(r.legs.count) leg(s), \(track?.maneuvers.count ?? 0) maneuvers")
         for m in track?.maneuvers ?? [] {
             AppLog.log("Nav", "  @\(Int(m.along)) m icon=\(m.icon) \"\(m.instruction)\"")
         }
@@ -246,7 +376,8 @@ final class NavigationEngine: NSObject, ObservableObject {
             lastSegment = fix.segment
         } else {
             offRouteCount += 1
-            if offRouteCount >= 3, Date().timeIntervalSince(lastReroute) > 12 {
+            // Parked at a stop (the car park can be well off the road): don't reroute.
+            if heldStop == nil, offRouteCount >= 3, Date().timeIntervalSince(lastReroute) > 12 {
                 AppLog.log("Nav", "Off route by \(Int(fix.offset)) m - rerouting")
                 calculateRoute(isReroute: true)
                 return
@@ -269,16 +400,41 @@ final class NavigationEngine: NSObject, ObservableObject {
             return
         }
 
+        // Riding away from a reached stop ends the hold.
+        if let held = heldStop {
+            let moved = location.distance(from: held.at)
+            if (moved >= holdReleaseMetres && location.speed > holdReleaseSpeed) || moved >= holdReleaseAnyMetres {
+                heldStop = nil
+                AppLog.log("Nav", "Moving on from stop \(held.index + 1) (\(Int(moved)) m) - resuming guidance")
+            }
+        }
+
         let maneuvers = track.maneuvers
         guard !maneuvers.isEmpty else { return }
         targetIndex = min(targetIndex, maneuvers.count - 1)
         if onRoute {
             while targetIndex < maneuvers.count - 1,
                   fix.along > maneuvers[targetIndex].along + advancePastMetres {
+                if let s = maneuvers[targetIndex].stopIndex { reachedStop(s, at: location) }
+                targetIndex += 1
+            }
+        }
+        // At a stop's pin (Apple's leg can end beside it): count it as reached.
+        if let s = maneuvers[targetIndex].stopIndex, targetIndex < maneuvers.count - 1,
+           stops.indices.contains(s) {
+            let pin = stops[s].placemark.coordinate
+            if location.distance(from: CLLocation(latitude: pin.latitude, longitude: pin.longitude)) < arriveMetres + 10 {
+                reachedStop(s, at: location)
                 targetIndex += 1
             }
         }
         let next = maneuvers[targetIndex]
+        distanceToNextStop = maneuvers.first { $0.stopIndex == nextStopIndex }.map { max($0.along - fix.along, 0) }
+
+        if let held = heldStop {
+            showStopReached(held.index)
+            return
+        }
 
         // Inside the turn (up to advancePastMetres past it) the distance reads 0.
         var toTurn = max(next.along - fix.along, 0)
