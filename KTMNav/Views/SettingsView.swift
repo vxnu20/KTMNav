@@ -3,9 +3,23 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var bike: BikeConnection
     @AppStorage(AppTheme.storageKey) private var theme: AppTheme = .system
+    @AppStorage("riderName") private var riderName = ""
 
     var body: some View {
         Form {
+            Section {
+                TextField("Your name", text: $riderName)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+            } header: {
+                Text("Rider")
+            } footer: {
+                let name = riderName.trimmingCharacters(in: .whitespaces)
+                Text(name.isEmpty
+                     ? "Add your name and the dash greets you when the bike connects."
+                     : "The dash shows \"Hi \(name)! Ready to Race?\" when the bike connects.")
+            }
+
             Section("Bike") {
                 NavigationLink {
                     BikePairingView()

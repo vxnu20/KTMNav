@@ -366,8 +366,12 @@ final class BikeConnection: NSObject, ObservableObject {
     }
 
     private func sendGreeting() {
-        writeData(BccuProtocol.turnIcon, BccuProtocol.turnIconPayload(BccuProtocol.TurnIcon.start.rawValue))
-        writeLabel(BccuProtocol.turnRoad, "iPhone connected", BccuProtocol.turnRoadMax)
+        // Text only: keep the turn icon hidden.
+        writeData(BccuProtocol.turnIcon, BccuProtocol.turnIconPayload(BccuProtocol.TurnIcon.undefined.rawValue, visibility: .off))
+        let name = (UserDefaults.standard.string(forKey: "riderName") ?? "").trimmingCharacters(in: .whitespaces)
+        let greeting = name.isEmpty ? "Ready to Race?" : "Hi \(name)! Ready to Race?"
+        AppLog.log("Dash", "Greeting: \"\(greeting)\"")
+        writeLabel(BccuProtocol.turnRoad, greeting, BccuProtocol.turnRoadMax)
         writeData(BccuProtocol.turnDistance, BccuProtocol.labelPayload("", maxLen: BccuProtocol.turnDistanceMax, visibility: .off))
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.currentGuidance == nil else { return }
