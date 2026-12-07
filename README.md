@@ -11,72 +11,64 @@ directly from iOS, using a port of [KTM-Nav-GEN3](https://github.com/Pavanayi1/K
 
 > **Unofficial.** This app is not affiliated with, endorsed by, or supported by KTM or Husqvarna. Use it at your own
 > risk, and never handle the phone while riding.
+>
+> **Core navigation only.** KTM Nav does one thing: turn-by-turn directions on your dash. It doesn't include the
+> extras other riding apps offer.
 
 ## Features
 
-- **Dash connection:** scan, pair, and run the full BCCU handshake (AES session keys).
-- **Silent reconnect** after the first pairing. The session keys are stored in the Keychain, so the dash doesn't ask
-  to "add device" again.
-- **Turn-by-turn on the dash** using Apple Maps routing (MapKit, no API key). The dash shows the turn arrow, distance
-  to the turn, road name, ETA, remaining distance, and "Rerouting" and "Arrived" banners.
-- **Choosing a route:** the app compares alternative routes on the map (time, distance, tolls, highways) before you
-  start. It reroutes automatically when you go off course.
-- Turn arrows cover normal, slight and sharp turns, keep left/right, U-turns, motorway ramps, and roundabout exits
-  for both left-hand and right-hand traffic.
-- **Home dashboard** with the connection status, plus a custom name for your bike.
-- **Light, dark or system theme.**
-- **Testing tools:** a dash test screen and an exportable protocol log.
-- Keeps running in the background with the phone locked.
+- **Turn-by-turn on the dash:** turn arrow, distance to the turn, road name, ETA and remaining distance, using Apple
+  Maps routing (no API key).
+- **Multiple stops:** add stops along the way. The dash tells you when you've reached one and waits until you ride
+  off before showing the next turn.
+- **Live Activity and Dynamic Island:** the next turn on the lock screen and around the camera.
+- **Route choice and saved routes:** compare alternatives (time, distance, tolls, highways) before you start, save
+  the ones you ride often, and reroute automatically when you go off course.
+- **Riding map:** follows your direction of travel in 3D, zooms out with speed, and shows live traffic.
+- **Pair once:** after the first pairing the app reconnects silently on every ignition cycle, and keeps working with
+  the phone locked in your pocket.
 
-## Requirements
+## Why isn't it on the App Store?
 
-- Xcode 16 or later
-- An iPhone on iOS 17 or later. The Simulator has no Bluetooth.
-- A free Apple ID is enough to install on your own phone. Apps signed that way expire after 7 days; reinstall from
-  Xcode to renew.
+Publishing on the App Store requires a paid Apple Developer Program membership, renewed every year. Installing an
+app from outside the App Store requires a computer with Xcode or a sideloading tool, and an app installed with a
+free Apple account stops working after 7 days and has to be renewed. Apple cites privacy and security as
+the reasons for these restrictions.
 
-## Build and install
+For now, KTM Nav is available here on GitHub, as source code and as an IPA for sideloading.
 
-1. Clone the repo and open `KTMNav.xcodeproj`.
-2. Set up signing. Your personal settings stay out of git:
-   ```sh
-   cp Config/Local.xcconfig.example Config/Local.xcconfig
-   ```
-   Edit `Config/Local.xcconfig`. Set `DEVELOPMENT_TEAM` to your Apple Team ID (in Xcode › Settings › Accounts) and
-   `PRODUCT_BUNDLE_IDENTIFIER` to something unique, such as `com.yourname.ktmnav`.
-3. Connect your iPhone, select it as the run destination, and press **⌘R** (Run, not Build).
-4. On the phone:
-   - Turn on Settings › Privacy & Security › **Developer Mode**.
-   - Trust your certificate in Settings › General › **VPN & Device Management**.
+## Installation
 
-> Avoid setting the Team in Xcode's *Signing & Capabilities* tab. Xcode writes it into `project.pbxproj`, which is
-> committed. Use `Config/Local.xcconfig` instead.
+KTM Nav is installed by sideloading. You need an iPhone on iOS 17 or later, a computer (macOS or Windows) and a
+free Apple ID.
+
+1. Download `KTMNav.ipa` from the [latest release](https://github.com/vxnu20/KTMNav/releases/latest). The file is
+   unsigned; the sideloading tool signs it with your Apple ID.
+2. Install it with one of these tools:
+
+   | Tool | Runs on | Renewing the 7-day signature |
+   |---|---|---|
+   | [Sideloadly](https://sideloadly.io) | macOS, Windows | Reinstall from the computer each week |
+   | [AltStore](https://altstore.io) | macOS, Windows (with AltServer) | Automatic over Wi-Fi while AltServer is running |
+   | [SideStore](https://sidestore.io) | On the iPhone, after a one-time setup on a computer | Automatic from the iPhone |
+
+3. On the iPhone, turn on Settings › Privacy & Security › **Developer Mode**, then trust your Apple ID in
+   Settings › General › **VPN & Device Management**.
+
+With a free Apple ID the app stops opening after 7 days until it is renewed (see the table). The app includes a
+Live Activity extension, so it uses two of the App IDs a free Apple ID can register each week.
 
 ## First ride
 
 1. Ignition on. On the dash, open Bluetooth and choose **add device**. The bike's turn-by-turn feature must be
    activated.
-2. In the app, open Settings (⚙) › **Bike & Pairing** › **Scan for bike** and tap your bike (usually `KTMxxxx`).
-3. Accept the iOS pairing prompt, then confirm on the dash. The dash shows "iPhone connected".
-4. Tap **Navigate**, search for a destination, pick a route, and press **Start**.
+2. In the app, open **Settings** › **Bike & Pairing** › **Scan for bike** and tap your bike (usually `KTMxxxx`).
+3. Accept the iOS pairing prompt, then confirm on the dash. The dash greets you with "Ready to Race?" (add your name
+   in Settings › **Rider** to make it personal).
+4. Tap **Navigate**, search for a destination, add any stops, pick a route, and press **Start**.
 5. In left-hand-traffic countries (India, UK, …), turn on **Left-hand traffic roundabouts** in Settings.
 
 If something goes wrong, see Settings › Testing › **Connection Log** and use the share button to export it.
-
-## Project layout
-
-| Path | What it does |
-|---|---|
-| `KTMNav/BLE/BccuProtocol.swift` | Dash GATT UUIDs, enums and payload builders |
-| `KTMNav/BLE/BccuCrypto.swift` | AES-CBC, framing, handshake and SHA-512 key derivation |
-| `KTMNav/BLE/BikeConnection.swift` | CoreBluetooth: scan, connect, handshake, write queue, reconnect, dash updates |
-| `KTMNav/BLE/KeyStore.swift` | Keychain storage of each bike's session key pool |
-| `KTMNav/Navigation/NavigationEngine.swift` | Location, MapKit routing and alternatives, tracking, rerouting |
-| `KTMNav/Navigation/RouteTrack.swift` | Route geometry: projecting a position onto the route, turn angles |
-| `KTMNav/Navigation/ManeuverMapper.swift` | Instruction text and turn angle → dash turn icon |
-| `KTMNav/Navigation/DashFormatter.swift` | Distance, ETA and road text sized for the dash slots |
-| `KTMNav/Views/` | SwiftUI screens: Home, Ride (map), Search, Settings, pairing, dash test, log |
-| `Config/` | Info.plist, shared signing defaults, and the template for your local signing file |
 
 ## Privacy
 
