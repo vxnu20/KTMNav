@@ -25,7 +25,7 @@ directly from iOS, using a port of [KTM-Nav-GEN3](https://github.com/Pavanayi1/K
   for both left-hand and right-hand traffic.
 - **Home dashboard** with the connection status, plus a custom name for your bike.
 - **Light, dark or system theme.**
-- **Testing tools:** a route simulator for bench testing, a dash test screen, and an exportable protocol log.
+- **Testing tools:** a dash test screen and an exportable protocol log.
 - Keeps running in the background with the phone locked.
 
 ## Requirements
@@ -58,8 +58,7 @@ directly from iOS, using a port of [KTM-Nav-GEN3](https://github.com/Pavanayi1/K
    activated.
 2. In the app, open Settings (⚙) › **Bike & Pairing** › **Scan for bike** and tap your bike (usually `KTMxxxx`).
 3. Accept the iOS pairing prompt, then confirm on the dash. The dash shows "iPhone connected".
-4. Tap **Navigate**, search for a destination, pick a route, and press **Start**. Tap ▶ to simulate the route while
-   parked.
+4. Tap **Navigate**, search for a destination, pick a route, and press **Start**.
 5. In left-hand-traffic countries (India, UK, …), turn on **Left-hand traffic roundabouts** in Settings.
 
 If something goes wrong, see Settings › Testing › **Connection Log** and use the share button to export it.
@@ -72,7 +71,7 @@ If something goes wrong, see Settings › Testing › **Connection Log** and use
 | `KTMNav/BLE/BccuCrypto.swift` | AES-CBC, framing, handshake and SHA-512 key derivation |
 | `KTMNav/BLE/BikeConnection.swift` | CoreBluetooth: scan, connect, handshake, write queue, reconnect, dash updates |
 | `KTMNav/BLE/KeyStore.swift` | Keychain storage of each bike's session key pool |
-| `KTMNav/Navigation/NavigationEngine.swift` | Location, MapKit routing and alternatives, tracking, rerouting, simulator |
+| `KTMNav/Navigation/NavigationEngine.swift` | Location, MapKit routing and alternatives, tracking, rerouting |
 | `KTMNav/Navigation/RouteTrack.swift` | Route geometry: projecting a position onto the route, turn angles |
 | `KTMNav/Navigation/ManeuverMapper.swift` | Instruction text and turn angle → dash turn icon |
 | `KTMNav/Navigation/DashFormatter.swift` | Distance, ETA and road text sized for the dash slots |

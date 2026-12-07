@@ -109,19 +109,6 @@ struct RouteTrack {
         return best
     }
 
-    /// Point (and travel bearing) at a distance along the route - used by the simulator.
-    func point(atAlong s: Double) -> (CLLocationCoordinate2D, Double) {
-        let s = min(max(s, 0), total)
-        var i = 0
-        while i < cumulative.count - 2 && cumulative[i + 1] < s { i += 1 }
-        let a = coords[i], b = coords[min(i + 1, coords.count - 1)]
-        let seg = cumulative[min(i + 1, cumulative.count - 1)] - cumulative[i]
-        let t = seg > 0 ? (s - cumulative[i]) / seg : 0
-        let c = CLLocationCoordinate2D(latitude: a.latitude + (b.latitude - a.latitude) * t,
-                                       longitude: a.longitude + (b.longitude - a.longitude) * t)
-        return (c, Self.bearing(a, b))
-    }
-
     // MARK: Geometry helpers
 
     static func metres(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {

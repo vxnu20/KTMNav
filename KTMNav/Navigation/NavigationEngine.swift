@@ -11,11 +11,13 @@ final class NavigationEngine: NSObject, ObservableObject {
 
     @Published private(set) var authorization: CLAuthorizationStatus = .notDetermined
     @Published private(set) var position: CLLocation?
+    /// Compass heading (true north, else magnetic), only updated while navigating.
+    /// The map uses it only when GPS has no course (stopped or very slow).
+    @Published private(set) var compassHeading: Double?
     @Published private(set) var route: MKRoute?
     @Published private(set) var destination: MKMapItem?
     @Published private(set) var isNavigating = false
     @Published private(set) var isCalculating = false
-    @Published private(set) var isSimulating = false
     @Published private(set) var nextInstruction = ""
     @Published private(set) var nextIcon: UInt8 = BccuProtocol.TurnIcon.goStraight.rawValue
     @Published private(set) var distanceToNext: Double = 0
@@ -31,27 +33,37 @@ final class NavigationEngine: NSObject, ObservableObject {
     /// Set when the options were requested for a saved route (shown in the panel).
     @Published private(set) var openedSavedRoute: SavedRoute?
 
-    /// Simulator speed in m/s (~43 km/h).
-    var simulationSpeed: Double = 12
-
     weak var bike: BikeConnection?
 
     // MARK: Internals
 
     private let locationManager = CLLocationManager()
+    private let liveActivity = LiveActivityController()
     private var track: RouteTrack?
     private var lastSegment: Int?
+    /// Index into `track.maneuvers` of the turn shown on the dash. Sticky: it only
+    /// moves forward once the rider is `advancePastMetres` beyond that turn, so GPS
+    /// noise at an intersection can't flip the dash between this turn and the next.
+    private var targetIndex = 0
+    /// Distance-to-turn smoothing: lowest distance seen for the current target.
+    private var smoothedTarget = -1
+    private var minTurnDistance = 0.0
     private var offRouteCount = 0
     private var lastReroute = Date.distantPast
-    private var simTimer: Timer?
-    private var simAlong: Double = 0
     private var arrivalWork: DispatchWorkItem?
     /// Path of a saved route being reopened: used to preselect the closest fresh option.
     private var preferredPath: [CLLocationCoordinate2D]?
 
     private let offRouteMetres: Double = 50
     private let arriveMetres: Double = 25
-    private let passedManeuverMetres: Double = 8
+    /// GPS fixes worse than this (tunnels, flyovers, tall buildings) or older than
+    /// `maxFixAge` don't move the rider along the route; guidance holds instead.
+    private let maxFixAccuracyMetres: Double = 40
+    private let maxFixAge: TimeInterval = 5
+    /// Advance to the next turn only once this far past the current one.
+    private let advancePastMetres: Double = 25
+    /// Distance-to-turn may only grow by more than this (a missed turn), not by GPS drift.
+    private let jitterToleranceMetres: Double = 25
 
     override init() {
         super.init()
@@ -59,6 +71,7 @@ final class NavigationEngine: NSObject, ObservableObject {
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
         locationManager.distanceFilter = kCLDistanceFilterNone
+        locationManager.headingFilter = 2
         authorization = locationManager.authorizationStatus
     }
 
@@ -100,7 +113,6 @@ final class NavigationEngine: NSObject, ObservableObject {
 
     func stop() {
         let wasGuiding = isNavigating || arrived
-        stopSimulation()
         arrivalWork?.cancel()
         isNavigating = false
         isCalculating = false
@@ -113,8 +125,10 @@ final class NavigationEngine: NSObject, ObservableObject {
         destination = nil
         arrived = false
         lastSegment = nil
+        resetTarget()
         nextInstruction = ""
         setBackgroundLocation(false)
+        liveActivity.end()
         if wasGuiding { bike?.show(nil) }
     }
 
@@ -132,7 +146,17 @@ final class NavigationEngine: NSObject, ObservableObject {
         req.transportType = .automobile
         // Offer choices up front; a reroute mid-ride just takes the best one.
         req.requestsAlternateRoutes = !isReroute
-        if isReroute { bike?.showBanner("Rerouting", icon: .rerouting, seconds: 3) }
+        if isReroute {
+            // Old-route guidance would be wrong from here on: hold the dash on
+            // "Rerouting" until the new route arrives (update() pauses meanwhile).
+            nextInstruction = "Rerouting…"
+            bike?.show(DashGuidance(icon: nextIcon, distance: "", road: "Rerouting...",
+                                    eta: eta.map(DashFormatter.eta) ?? "",
+                                    remaining: DashFormatter.remaining(remaining)))
+            bike?.showBanner("Rerouting", icon: .rerouting, seconds: 3)
+            liveActivity.update(liveState(symbol: "arrow.triangle.2.circlepath", distance: "",
+                                          instruction: "Rerouting…", rerouting: true))
+        }
 
         MKDirections(request: req).calculate { [weak self] response, error in
             guard let self, self.destination === destination else { return }
@@ -165,6 +189,7 @@ final class NavigationEngine: NSObject, ObservableObject {
         route = r
         track = RouteTrack(route: r, leftHandTraffic: lht)
         lastSegment = nil
+        resetTarget()
         offRouteCount = 0
         isNavigating = true
         setBackgroundLocation(true)
@@ -172,10 +197,22 @@ final class NavigationEngine: NSObject, ObservableObject {
         for m in track?.maneuvers ?? [] {
             AppLog.log("Nav", "  @\(Int(m.along)) m icon=\(m.icon) \"\(m.instruction)\"")
         }
+        if let first = track?.maneuvers.first {
+            liveActivity.start(destination: destination?.name ?? "Destination",
+                               state: liveState(symbol: TurnGlyph.symbol(for: first.icon),
+                                                distance: DashFormatter.distance(first.along),
+                                                instruction: first.instruction))
+        }
         if let p = position { update(with: p) }
     }
 
     private func setBackgroundLocation(_ on: Bool) {
+        if on, CLLocationManager.headingAvailable() {
+            locationManager.startUpdatingHeading()
+        } else {
+            locationManager.stopUpdatingHeading()
+            compassHeading = nil
+        }
         #if os(iOS)
         locationManager.allowsBackgroundLocationUpdates = on
         locationManager.showsBackgroundLocationIndicator = on
@@ -185,21 +222,35 @@ final class NavigationEngine: NSObject, ObservableObject {
 
     // MARK: Tracking
 
-    private func update(with location: CLLocation) {
-        guard isNavigating, let track, !arrived else { return }
-        guard let fix = track.project(location.coordinate, hint: lastSegment) else { return }
-        lastSegment = fix.segment
+    private func resetTarget() {
+        targetIndex = 0
+        smoothedTarget = -1
+        minTurnDistance = 0
+    }
 
-        // Off-route detection (ignore poor GPS fixes).
-        if fix.offset > max(offRouteMetres, location.horizontalAccuracy * 1.5) {
+    private func update(with location: CLLocation) {
+        // While a reroute is being calculated the old route is wrong: hold the dash.
+        guard isNavigating, let track, !arrived, !isCalculating else { return }
+        // A poor or stale fix can be tens of metres out: it would skip a turn or
+        // trigger a false reroute. Keep the last good guidance until GPS recovers.
+        guard location.horizontalAccuracy <= maxFixAccuracyMetres,
+              -location.timestamp.timeIntervalSinceNow <= maxFixAge else { return }
+        guard let fix = track.project(location.coordinate, hint: lastSegment) else { return }
+
+        // Off-route detection; the fix is known to be good to within maxFixAccuracyMetres.
+        let onRoute = fix.offset <= offRouteMetres
+        if onRoute {
+            offRouteCount = 0
+            // Only an on-route fix moves the search hint, so a stray fix can't snap
+            // the rider onto another part of the route (a parallel road, the way back).
+            lastSegment = fix.segment
+        } else {
             offRouteCount += 1
-            if offRouteCount >= 3, Date().timeIntervalSince(lastReroute) > 12, !isSimulating {
+            if offRouteCount >= 3, Date().timeIntervalSince(lastReroute) > 12 {
                 AppLog.log("Nav", "Off route by \(Int(fix.offset)) m - rerouting")
                 calculateRoute(isReroute: true)
                 return
             }
-        } else {
-            offRouteCount = 0
         }
 
         let rem = max(track.total - fix.along, 0)
@@ -207,24 +258,67 @@ final class NavigationEngine: NSObject, ObservableObject {
         let fraction = track.total > 0 ? rem / track.total : 0
         eta = Date().addingTimeInterval(track.expectedTravelTime * fraction)
 
-        let next = track.maneuvers.first { $0.along > fix.along + passedManeuverMetres } ?? track.maneuvers.last
-        guard let next else { return }
-        nextInstruction = next.instruction
-        nextIcon = next.icon
-        distanceToNext = max(next.along - fix.along, 0)
-
-        if rem < arriveMetres {
+        // Arrival: along-route distance, or close to the pin itself (Apple's route
+        // can end short of or beside the destination coordinate).
+        let toPin = destination.map {
+            location.distance(from: CLLocation(latitude: $0.placemark.coordinate.latitude,
+                                               longitude: $0.placemark.coordinate.longitude))
+        } ?? .infinity
+        if rem < arriveMetres || (toPin < arriveMetres + 10 && rem < 150) {
             didArrive()
             return
         }
 
+        let maneuvers = track.maneuvers
+        guard !maneuvers.isEmpty else { return }
+        targetIndex = min(targetIndex, maneuvers.count - 1)
+        if onRoute {
+            while targetIndex < maneuvers.count - 1,
+                  fix.along > maneuvers[targetIndex].along + advancePastMetres {
+                targetIndex += 1
+            }
+        }
+        let next = maneuvers[targetIndex]
+
+        // Inside the turn (up to advancePastMetres past it) the distance reads 0.
+        var toTurn = max(next.along - fix.along, 0)
+        if targetIndex != smoothedTarget {
+            smoothedTarget = targetIndex
+            minTurnDistance = toTurn
+        } else if toTurn < minTurnDistance || toTurn > minTurnDistance + jitterToleranceMetres {
+            minTurnDistance = toTurn
+        } else {
+            toTurn = minTurnDistance // GPS drift backwards: keep the lower reading
+        }
+
+        nextInstruction = next.instruction
+        nextIcon = next.icon
+        distanceToNext = toTurn
+
         bike?.show(DashGuidance(
             icon: next.icon,
-            distance: DashFormatter.distance(distanceToNext),
+            distance: DashFormatter.distance(toTurn),
             road: next.road,
             eta: eta.map(DashFormatter.eta) ?? "",
-            remaining: DashFormatter.distance(rem)
+            remaining: DashFormatter.remaining(rem)
         ))
+        liveActivity.update(liveState(symbol: TurnGlyph.symbol(for: next.icon),
+                                      distance: DashFormatter.distance(toTurn),
+                                      instruction: next.instruction))
+    }
+
+    /// Live Activity content; ETA and remaining come from the current tracking state.
+    private func liveState(symbol: String, distance: String, instruction: String,
+                           arrived: Bool = false, rerouting: Bool = false) -> LiveActivityController.State {
+        LiveActivityController.State(
+            symbol: symbol,
+            distance: distance,
+            instruction: instruction,
+            eta: arrived ? "" : (eta.map(DashFormatter.eta) ?? ""),
+            remaining: arrived ? "" : DashFormatter.remaining(remaining),
+            arrived: arrived,
+            rerouting: rerouting
+        )
     }
 
     private func didArrive() {
@@ -233,37 +327,15 @@ final class NavigationEngine: NSObject, ObservableObject {
         nextIcon = BccuProtocol.TurnIcon.end.rawValue
         distanceToNext = 0
         AppLog.log("Nav", "Arrived")
-        stopSimulation()
         bike?.show(DashGuidance(icon: BccuProtocol.TurnIcon.end.rawValue, distance: "0 m",
                                 road: "You have arrived", eta: "", remaining: ""))
         bike?.showBanner("Arrived", icon: .targetReached, seconds: 6)
+        liveActivity.end(final: liveState(symbol: "flag.checkered", distance: "",
+                                          instruction: "You have arrived", arrived: true),
+                         linger: 60)
         let work = DispatchWorkItem { [weak self] in self?.stop() }
         arrivalWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
-    }
-
-    // MARK: Simulation (bench-test the dash without riding)
-
-    func startSimulation() {
-        guard let track, isNavigating else { return }
-        isSimulating = true
-        simAlong = lastSegment.map { track.cumulative[$0] } ?? 0
-        simTimer?.invalidate()
-        simTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, let track = self.track else { return }
-            self.simAlong += self.simulationSpeed
-            let (c, course) = track.point(atAlong: self.simAlong)
-            let loc = CLLocation(coordinate: c, altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5,
-                                 course: course, speed: self.simulationSpeed, timestamp: Date())
-            self.position = loc
-            self.update(with: loc)
-        }
-    }
-
-    func stopSimulation() {
-        simTimer?.invalidate()
-        simTimer = nil
-        isSimulating = false
     }
 }
 
@@ -277,7 +349,7 @@ extension NavigationEngine: CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard !isSimulating, let loc = locations.last, loc.horizontalAccuracy >= 0 else { return }
+        guard let loc = locations.last, loc.horizontalAccuracy >= 0 else { return }
         position = loc
         if destination != nil, track == nil, routeOptions.isEmpty, !isCalculating, !arrived,
            Date().timeIntervalSince(lastReroute) > 10 {
@@ -285,6 +357,11 @@ extension NavigationEngine: CLLocationManagerDelegate {
             calculateRoute(isReroute: false)
         }
         update(with: loc)
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let h = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        if h >= 0 { compassHeading = h }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {

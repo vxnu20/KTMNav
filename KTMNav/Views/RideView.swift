@@ -6,19 +6,20 @@ struct RideView: View {
     @EnvironmentObject var bike: BikeConnection
     @State private var camera: MapCameraPosition = .userLocation(followsHeading: false, fallback: .automatic)
     @State private var showSearch = false
+    /// Camera tracks the rider while navigating; panning/zooming turns it off
+    /// until "Re-centre" is tapped.
+    @State private var following = true
+    // Follow-camera state, ported from the reference app's navigation camera.
+    /// Map rotation in degrees, kept unwrapped (e.g. 365) so a turn through north
+    /// animates the short way instead of spinning round.
+    @State private var bearing: Double = 0
+    @State private var smoothSpeed: Double = 0
+    @State private var lastFollowTime: Date?
 
     var body: some View {
         ZStack(alignment: .top) {
             Map(position: $camera) {
                 UserAnnotation()
-                if nav.isSimulating, let p = nav.position {
-                    Annotation("Simulated", coordinate: p.coordinate) {
-                        Image(systemName: "location.north.circle.fill")
-                            .font(.title)
-                            .foregroundStyle(.white, .orange)
-                            .rotationEffect(.degrees(p.course >= 0 ? p.course : 0))
-                    }
-                }
                 if let route = nav.route {
                     MapPolyline(route.polyline)
                         .stroke(.orange, lineWidth: 7)
@@ -53,10 +54,15 @@ struct RideView: View {
                         .tint(.orange)
                 }
             }
+            // Apple's live traffic layer, 3D buildings where Apple has them.
+            .mapStyle(.standard(elevation: .realistic, pointsOfInterest: .all, showsTraffic: true))
             .mapControls {
                 MapUserLocationButton()
                 MapCompass()
             }
+            .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in stopFollowing() })
+            .simultaneousGesture(MagnifyGesture().onChanged { _ in stopFollowing() })
+            .simultaneousGesture(RotateGesture().onChanged { _ in stopFollowing() })
             .ignoresSafeArea(edges: .bottom)
 
             VStack(spacing: 8) {
@@ -65,6 +71,18 @@ struct RideView: View {
                     GuidanceCard()
                 }
                 Spacer()
+                if nav.isNavigating && !following {
+                    Button {
+                        following = true
+                        resetFollowSmoothing()
+                        followRider(animated: true)
+                    } label: {
+                        Label("Re-centre", systemImage: "location.north.line.fill")
+                            .font(.subheadline.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 bottomBar
             }
             .padding()
@@ -93,16 +111,79 @@ struct RideView: View {
             if nav.isChoosingRoute { fitRouteOptions() }
         }
         .onChange(of: nav.isNavigating) { _, navigating in
-            if navigating { camera = .userLocation(followsHeading: true, fallback: .automatic) }
-        }
-        .onChange(of: nav.isSimulating) { _, sim in
-            if sim, let p = nav.position {
-                camera = .camera(MapCamera(centerCoordinate: p.coordinate, distance: 1200))
+            following = true
+            resetFollowSmoothing()
+            if navigating {
+                followRider(animated: false)
+            } else {
+                // Like the reference: back to a flat, north-up map when navigation ends.
+                bearing = 0
+                if let p = nav.position {
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        camera = .camera(MapCamera(centerCoordinate: p.coordinate, distance: 1200, heading: 0, pitch: 0))
+                    }
+                } else {
+                    camera = .userLocation(followsHeading: false, fallback: .automatic)
+                }
             }
         }
-        .onChange(of: nav.position) { _, p in
-            guard nav.isSimulating, let p else { return }
-            camera = .camera(MapCamera(centerCoordinate: p.coordinate, distance: 1200, heading: max(p.course, 0)))
+        .onChange(of: nav.position) { _, _ in
+            guard nav.isNavigating, following else { return }
+            followRider(animated: true)
+        }
+        .onChange(of: nav.compassHeading) { _, _ in
+            // The compass only matters while GPS has no course (stopped / very slow).
+            guard nav.isNavigating, following, (nav.position?.course ?? -1) < 0 else { return }
+            followRider(animated: true)
+        }
+    }
+
+    private func stopFollowing() {
+        if nav.isNavigating && following { following = false }
+    }
+
+    private func resetFollowSmoothing() {
+        lastFollowTime = nil
+        smoothSpeed = max(0, nav.position?.speed ?? 0)
+    }
+
+    /// Navigation camera, as in the reference app: direction of travel up, 55° tilt,
+    /// zoomed out as speed rises (zoom 17.5 standing still -> 15.2 at 108 km/h and above).
+    /// Rotation source in the reference's order: GPS course, else compass, else keep
+    /// the current angle. The reference smooths every frame (~0.14 s time constant);
+    /// here each update animates over 0.45 s, which looks the same.
+    private func followRider(animated: Bool) {
+        guard let p = nav.position else {
+            camera = .userLocation(followsHeading: false, fallback: .automatic)
+            return
+        }
+
+        if let target = p.course >= 0 ? p.course : nav.compassHeading {
+            let current = (bearing.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
+            var delta = target - current
+            while delta > 180 { delta -= 360 }
+            while delta < -180 { delta += 360 }
+            bearing += delta
+        }
+
+        let now = Date()
+        let speed = max(0, p.speed)
+        if let last = lastFollowTime {
+            let dt = min(max(now.timeIntervalSince(last), 0.001), 2)
+            smoothSpeed += (speed - smoothSpeed) * (1 - exp(-dt / 0.6))
+        } else {
+            smoothSpeed = speed
+        }
+        lastFollowTime = now
+
+        let zoom = 17.5 - min(1, smoothSpeed / 30) * 2.3
+        // ~430 m from the rider at zoom 17.5, doubling for each zoom level out.
+        let distance = 430 * pow(2, 17.5 - zoom)
+        let cam = MapCamera(centerCoordinate: p.coordinate, distance: distance, heading: bearing, pitch: 55)
+        if animated {
+            withAnimation(.easeOut(duration: 0.45)) { camera = .camera(cam) }
+        } else {
+            camera = .camera(cam)
         }
     }
 
@@ -121,17 +202,10 @@ struct RideView: View {
                 VStack(alignment: .leading) {
                     Text(nav.eta.map { DashFormatter.eta($0) } ?? "--")
                         .font(.title2.bold())
-                    Text(DashFormatter.distance(nav.remaining))
+                    Text(DashFormatter.remaining(nav.remaining))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    nav.isSimulating ? nav.stopSimulation() : nav.startSimulation()
-                } label: {
-                    Image(systemName: nav.isSimulating ? "pause.fill" : "play.fill")
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.bordered)
                 Button(role: .destructive) { nav.stop() } label: {
                     Text("End").bold().frame(minWidth: 50)
                 }
@@ -310,7 +384,7 @@ struct RouteOptionRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(RouteText.duration(route.expectedTravelTime)).font(.headline)
-                    Text(DashFormatter.distance(route.distance)).foregroundStyle(.secondary)
+                    Text(DashFormatter.remaining(route.distance)).foregroundStyle(.secondary)
                 }
                 Text(route.name.isEmpty ? "Route \(index + 1)" : "via \(route.name)")
                     .font(.subheadline)
