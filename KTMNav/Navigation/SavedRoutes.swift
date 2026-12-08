@@ -17,14 +17,16 @@ struct SavedRoute: Codable, Identifiable, Equatable {
     /// Route path as [latitude, longitude] pairs, thinned to roughly every 30 m.
     var path: [[Double]]
     var savedAt: Date
-    /// Stops between start and destination, in order. Optional so routes saved
-    /// before stops existed still load.
+    /// Stops and via points between start and destination, in order. Optional so
+    /// routes saved before stops existed still load.
     var stops: [SavedStop]?
 
     struct SavedStop: Codable, Equatable {
         var name: String
         var latitude: Double
         var longitude: Double
+        /// True for a via point. Optional: routes saved before via points are all stops.
+        var isVia: Bool?
 
         var mapItem: MKMapItem {
             let item = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude)))
@@ -33,8 +35,11 @@ struct SavedRoute: Codable, Identifiable, Equatable {
         }
     }
 
-    var stopItems: [MKMapItem] { (stops ?? []).map(\.mapItem) }
-    var stopCount: Int { stops?.count ?? 0 }
+    var waypoints: [Waypoint] {
+        (stops ?? []).map { Waypoint(item: $0.mapItem, isVia: $0.isVia ?? false) }
+    }
+    var stopCount: Int { (stops ?? []).filter { !($0.isVia ?? false) }.count }
+    var viaCount: Int { (stops ?? []).filter { $0.isVia ?? false }.count }
 
     var destination: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: destinationLatitude, longitude: destinationLongitude)
@@ -50,7 +55,7 @@ struct SavedRoute: Codable, Identifiable, Equatable {
         return item
     }
 
-    init(name: String, destinationName: String, route: TripRoute, stops: [MKMapItem]) {
+    init(name: String, destinationName: String, route: TripRoute, waypoints: [Waypoint]) {
         let dest = route.coordinates.last ?? route.legs.last?.polyline.coordinate ?? kCLLocationCoordinate2DInvalid
         self.name = name
         self.destinationName = destinationName
@@ -61,10 +66,11 @@ struct SavedRoute: Codable, Identifiable, Equatable {
         self.expectedTravelTime = route.expectedTravelTime
         self.path = RouteMatcher.thin(route.coordinates).map { [$0.latitude, $0.longitude] }
         self.savedAt = Date()
-        self.stops = stops.isEmpty ? nil : stops.enumerated().map { i, item in
-            SavedStop(name: item.name ?? "Stop \(i + 1)",
-                      latitude: item.placemark.coordinate.latitude,
-                      longitude: item.placemark.coordinate.longitude)
+        self.stops = waypoints.isEmpty ? nil : waypoints.map { wp in
+            SavedStop(name: wp.name,
+                      latitude: wp.coordinate.latitude,
+                      longitude: wp.coordinate.longitude,
+                      isVia: wp.isVia ? true : nil)
         }
     }
 }
@@ -106,10 +112,10 @@ final class SavedRoutesStore: ObservableObject {
     }
 
     /// True when this exact route option to this destination is already saved.
-    func contains(route: TripRoute, destinationName: String, stopCount: Int) -> Bool {
+    func contains(route: TripRoute, destinationName: String, waypointCount: Int) -> Bool {
         routes.contains {
             $0.destinationName == destinationName && $0.via == route.name
-                && $0.stopCount == stopCount
+                && ($0.stops?.count ?? 0) == waypointCount
                 && abs($0.distance - route.distance) < 200
         }
     }

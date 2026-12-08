@@ -16,13 +16,24 @@ final class NavigationEngine: NSObject, ObservableObject {
     @Published private(set) var compassHeading: Double?
     @Published private(set) var route: TripRoute?
     @Published private(set) var destination: MKMapItem?
-    /// Stops between here and the destination, in order.
-    @Published private(set) var stops: [MKMapItem] = []
-    /// Index into `stops` of the first stop not reached yet (== stops.count once all are done).
-    @Published private(set) var nextStopIndex = 0
+    /// Stops and via points between here and the destination, in order.
+    @Published private(set) var waypoints: [Waypoint] = []
+    /// Index into `waypoints` of the first one not reached or passed yet.
+    @Published private(set) var nextWaypointIndex = 0
     /// Distance along the route to the next stop, while navigating.
     @Published private(set) var distanceToNextStop: Double?
-    var nextStop: MKMapItem? { stops.indices.contains(nextStopIndex) ? stops[nextStopIndex] : nil }
+    /// Index of the next stop (not via point) still ahead.
+    var nextStopIndex: Int? {
+        guard nextWaypointIndex < waypoints.count else { return nil }
+        return (nextWaypointIndex..<waypoints.count).first { !waypoints[$0].isVia }
+    }
+    var nextStop: Waypoint? { nextStopIndex.map { waypoints[$0] } }
+    var stopCount: Int { waypoints.filter { !$0.isVia }.count }
+    var viaCount: Int { waypoints.filter(\.isVia).count }
+    /// 1-based number of the stop at `index`, counting stops only (not via points).
+    func stopNumber(_ index: Int) -> Int {
+        waypoints.prefix(index + 1).filter { !$0.isVia }.count
+    }
     @Published private(set) var isNavigating = false
     @Published private(set) var isCalculating = false
     @Published private(set) var nextInstruction = ""
@@ -119,7 +130,7 @@ final class NavigationEngine: NSObject, ObservableObject {
         stop()
         openedSavedRoute = saved
         preferredPath = saved.pathCoordinates
-        stops = saved.stopItems
+        waypoints = saved.waypoints
         destination = saved.mapItem
         calculateRoute(isReroute: false)
     }
@@ -142,8 +153,8 @@ final class NavigationEngine: NSObject, ObservableObject {
         route = nil
         track = nil
         destination = nil
-        stops = []
-        nextStopIndex = 0
+        waypoints = []
+        nextWaypointIndex = 0
         distanceToNextStop = nil
         routingToken = UUID() // drop any routing still in flight
         heldStop = nil
@@ -156,33 +167,57 @@ final class NavigationEngine: NSObject, ObservableObject {
         if wasGuiding { bike?.show(nil) }
     }
 
-    // MARK: Stops
+    // MARK: Stops and via points
 
     /// Add a stop before the destination (while choosing a route) and re-plan.
     func addStop(_ item: MKMapItem) {
-        stops.append(item)
+        waypoints.append(.stop(item))
         replan()
     }
 
-    func removeStops(at offsets: IndexSet) {
-        for i in offsets.sorted(by: >) where stops.indices.contains(i) { stops.remove(at: i) }
+    /// Long-press on the map while choosing a route: route through this point.
+    /// It goes between the two trip points where it adds the least detour.
+    func addViaPoint(at coordinate: CLLocationCoordinate2D) {
+        guard !isNavigating, let destination else { return }
+        let start = position?.coordinate ?? routeOptions.first?.coordinates.first ?? coordinate
+        let points = [start] + waypoints.map(\.coordinate) + [destination.placemark.coordinate]
+        var best = waypoints.count, bestCost = Double.infinity
+        for k in 0..<(points.count - 1) {
+            let cost = RouteTrack.metres(points[k], coordinate) + RouteTrack.metres(coordinate, points[k + 1])
+                - RouteTrack.metres(points[k], points[k + 1])
+            if cost < bestCost { bestCost = cost; best = k }
+        }
+        waypoints.insert(.via(at: coordinate), at: best)
+        AppLog.log("Nav", "Via point added as point \(best + 1) of \(waypoints.count)")
         replan()
     }
 
-    func moveStops(from offsets: IndexSet, to destinationIndex: Int) {
-        let moving = offsets.sorted().filter { stops.indices.contains($0) }.map { stops[$0] }
-        var rest = stops.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
+    func removeWaypoint(_ id: Waypoint.ID) {
+        guard !isNavigating, let i = waypoints.firstIndex(where: { $0.id == id }) else { return }
+        waypoints.remove(at: i)
+        replan()
+    }
+
+    func removeWaypoints(at offsets: IndexSet) {
+        for i in offsets.sorted(by: >) where waypoints.indices.contains(i) { waypoints.remove(at: i) }
+        replan()
+    }
+
+    func moveWaypoints(from offsets: IndexSet, to destinationIndex: Int) {
+        let moving = offsets.sorted().filter { waypoints.indices.contains($0) }.map { waypoints[$0] }
+        var rest = waypoints.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
         let insertAt = min(destinationIndex - offsets.filter { $0 < destinationIndex }.count, rest.count)
         rest.insert(contentsOf: moving, at: max(insertAt, 0))
-        stops = rest
+        waypoints = rest
         replan()
     }
 
-    /// Give up on the next stop mid-ride and route on to the one after (or the destination).
+    /// Give up on the next stop mid-ride and route on to the one after (or the
+    /// destination). Via points before that stop are dropped with it.
     func skipNextStop() {
-        guard isNavigating, let stop = nextStop else { return }
-        AppLog.log("Nav", "Skipping stop \(nextStopIndex + 1) \"\(stop.name ?? "")\"")
-        nextStopIndex += 1
+        guard isNavigating, let i = nextStopIndex else { return }
+        AppLog.log("Nav", "Skipping stop \(stopNumber(i)) \"\(waypoints[i].name)\"")
+        nextWaypointIndex = i + 1
         distanceToNextStop = nil
         calculateRoute(isReroute: true)
     }
@@ -196,18 +231,19 @@ final class NavigationEngine: NSObject, ObservableObject {
     }
 
     private func reachedStop(_ index: Int, at location: CLLocation) {
-        guard index >= nextStopIndex, stops.indices.contains(index) else { return }
-        nextStopIndex = index + 1
+        guard index >= nextWaypointIndex, waypoints.indices.contains(index), !waypoints[index].isVia else { return }
+        nextWaypointIndex = index + 1
         distanceToNextStop = nil
         heldStop = (index, location)
-        AppLog.log("Nav", "Reached stop \(index + 1) \"\(stops[index].name ?? "")\" - holding until the rider moves on")
-        bike?.showBanner("Stop \(index + 1) reached", icon: .waypoint, seconds: 5)
+        let n = stopNumber(index)
+        AppLog.log("Nav", "Reached stop \(n) \"\(waypoints[index].name)\" - holding until the rider moves on")
+        bike?.showBanner("Stop \(n) reached", icon: .waypoint, seconds: 5)
     }
 
     /// Dash, phone and Live Activity while held at a reached stop.
     private func showStopReached(_ index: Int) {
-        let text = "Stop \(index + 1) reached"
-        let name = stops.indices.contains(index) ? (stops[index].name ?? "") : ""
+        let text = "Stop \(stopNumber(index)) reached"
+        let name = waypoints.indices.contains(index) ? waypoints[index].name : ""
         nextInstruction = name.isEmpty ? text : "\(text) · \(name)"
         nextIcon = BccuProtocol.TurnIcon.end.rawValue
         distanceToNext = 0
@@ -229,9 +265,9 @@ final class NavigationEngine: NSObject, ObservableObject {
         lastReroute = Date()
         let token = UUID()
         routingToken = token
-        let firstPending = min(nextStopIndex, stops.count)
-        let pending = Array(stops[firstPending...])
-        let points = [MKMapItem(placemark: MKPlacemark(coordinate: from.coordinate))] + pending + [destination]
+        let firstPending = min(nextWaypointIndex, waypoints.count)
+        let pending = Array(waypoints[firstPending...])
+        let points = [MKMapItem(placemark: MKPlacemark(coordinate: from.coordinate))] + pending.map(\.item) + [destination]
         if isReroute {
             // Old-route guidance would be wrong from here on: hold the dash on
             // "Rerouting" until the new route arrives (update() pauses meanwhile).
@@ -251,20 +287,23 @@ final class NavigationEngine: NSObject, ObservableObject {
             self.isCalculating = false
 
             if let failed = legs.firstIndex(where: { $0.isEmpty }) {
-                let failedStop = firstPending + failed
-                let isStop = failed < pending.count
-                let name = points[failed + 1].name ?? (isStop ? "stop \(failedStop + 1)" : "the destination")
+                let failedIndex = firstPending + failed
+                let isWaypoint = failed < pending.count
+                let isVia = isWaypoint && pending[failed].isVia
+                let name = isWaypoint ? (isVia ? "the via point" : pending[failed].name) : (points[failed + 1].name ?? "the destination")
                 AppLog.log("Nav", "!! Routing failed: no route to \(name)")
                 if isReroute { return } // keep the old route; off-route detection retries
-                if isStop {
-                    // Drop the unreachable stop and plan the rest of the trip.
-                    self.stops.remove(at: failedStop)
-                    self.errorMessage = "No route found to \(name). The stop was removed."
+                if isWaypoint, self.waypoints.indices.contains(failedIndex) {
+                    // Drop the unreachable point and plan the rest of the trip.
+                    self.waypoints.remove(at: failedIndex)
+                    self.errorMessage = isVia
+                        ? "No road route through that point. The via point was removed."
+                        : "No route found to \(name). The stop was removed."
                     self.calculateRoute(isReroute: false)
                 } else {
                     self.errorMessage = "No route found to \(name)"
                     self.destination = nil // don't keep retrying; the rider can search again
-                    self.stops = []
+                    self.waypoints = []
                 }
                 return
             }
@@ -313,10 +352,10 @@ final class NavigationEngine: NSObject, ObservableObject {
     private func apply(_ r: TripRoute) {
         let lht = bike?.leftHandTraffic ?? false
         route = r
-        let pendingStops = (min(nextStopIndex, stops.count)..<stops.count).map {
-            (index: $0, name: stops[$0].name ?? "Stop \($0 + 1)")
+        let pending = (min(nextWaypointIndex, waypoints.count)..<waypoints.count).map {
+            (index: $0, name: waypoints[$0].name, isVia: waypoints[$0].isVia)
         }
-        track = RouteTrack(legs: r.legs, stops: pendingStops, leftHandTraffic: lht)
+        track = RouteTrack(legs: r.legs, waypoints: pending, leftHandTraffic: lht)
         heldStop = nil
         lastSegment = nil
         resetTarget()
@@ -418,18 +457,24 @@ final class NavigationEngine: NSObject, ObservableObject {
                 if let s = maneuvers[targetIndex].stopIndex { reachedStop(s, at: location) }
                 targetIndex += 1
             }
+            // Via points are passed silently once the rider is beyond them.
+            while nextWaypointIndex < waypoints.count, waypoints[nextWaypointIndex].isVia,
+                  let a = track.waypointAlong[nextWaypointIndex], fix.along > a + advancePastMetres {
+                AppLog.log("Nav", "Passed via point \(nextWaypointIndex + 1)")
+                nextWaypointIndex += 1
+            }
         }
         // At a stop's pin (Apple's leg can end beside it): count it as reached.
         if let s = maneuvers[targetIndex].stopIndex, targetIndex < maneuvers.count - 1,
-           stops.indices.contains(s) {
-            let pin = stops[s].placemark.coordinate
+           waypoints.indices.contains(s) {
+            let pin = waypoints[s].coordinate
             if location.distance(from: CLLocation(latitude: pin.latitude, longitude: pin.longitude)) < arriveMetres + 10 {
                 reachedStop(s, at: location)
                 targetIndex += 1
             }
         }
         let next = maneuvers[targetIndex]
-        distanceToNextStop = maneuvers.first { $0.stopIndex == nextStopIndex }.map { max($0.along - fix.along, 0) }
+        distanceToNextStop = nextStopIndex.flatMap { track.waypointAlong[$0] }.map { max($0 - fix.along, 0) }
 
         if let held = heldStop {
             showStopReached(held.index)

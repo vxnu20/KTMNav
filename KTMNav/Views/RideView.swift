@@ -18,6 +18,7 @@ struct RideView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
+            MapReader { proxy in
             Map(position: $camera) {
                 UserAnnotation()
                 if let route = nav.route {
@@ -51,11 +52,28 @@ struct RideView: View {
                         }
                     }
                 }
-                ForEach(Array(nav.stops.enumerated()), id: \.offset) { item in
-                    Marker(item.element.name ?? "Stop \(item.offset + 1)",
-                           monogram: Text("\(item.offset + 1)"),
-                           coordinate: item.element.placemark.coordinate)
-                        .tint(nav.isNavigating && item.offset < nav.nextStopIndex ? .gray : .blue)
+                ForEach(Array(nav.waypoints.enumerated()), id: \.element.id) { item in
+                    let passed = nav.isNavigating && item.offset < nav.nextWaypointIndex
+                    if item.element.isVia {
+                        // Via point: a small dot; tap it to remove it while choosing a route.
+                        Annotation("", coordinate: item.element.coordinate) {
+                            Button { nav.removeWaypoint(item.element.id) } label: {
+                                Circle()
+                                    .fill(.white)
+                                    .frame(width: 16, height: 16)
+                                    .overlay(Circle().stroke(passed ? Color.gray : Color.orange, lineWidth: 4))
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(nav.isNavigating)
+                        }
+                    } else {
+                        Marker(item.element.name,
+                               monogram: Text("\(nav.stopNumber(item.offset))"),
+                               coordinate: item.element.coordinate)
+                            .tint(passed ? .gray : .blue)
+                    }
                 }
                 if let dest = nav.destination {
                     Marker(dest.name ?? "Destination", systemImage: "flag.checkered", coordinate: dest.placemark.coordinate)
@@ -71,7 +89,20 @@ struct RideView: View {
             .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in stopFollowing() })
             .simultaneousGesture(MagnifyGesture().onChanged { _ in stopFollowing() })
             .simultaneousGesture(RotateGesture().onChanged { _ in stopFollowing() })
+            // Long-press while choosing a route: add a via point there.
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.5)
+                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+                    .onEnded { value in
+                        guard nav.isChoosingRoute, !nav.isCalculating,
+                              case .second(true, let drag?) = value,
+                              let coordinate = proxy.convert(drag.location, from: .local) else { return }
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        nav.addViaPoint(at: coordinate)
+                    }
+            )
             .ignoresSafeArea(edges: .bottom)
+            }
 
             VStack(spacing: 8) {
                 BikeStatusPill()
@@ -223,14 +254,14 @@ struct RideView: View {
             RouteOptionsPanel()
         } else if nav.isNavigating {
             VStack(spacing: 10) {
-                if let stop = nav.nextStop {
+                if let stop = nav.nextStop, let stopIndex = nav.nextStopIndex {
                     HStack(spacing: 8) {
-                        Image(systemName: "\(nav.nextStopIndex + 1).circle.fill")
+                        Image(systemName: "\(nav.stopNumber(stopIndex)).circle.fill")
                             .foregroundStyle(.blue)
                             .font(.title3)
                         VStack(alignment: .leading, spacing: 0) {
                             Text("Next stop").font(.caption).foregroundStyle(.secondary)
-                            Text(stop.name ?? "Stop \(nav.nextStopIndex + 1)")
+                            Text(stop.name)
                                 .font(.subheadline.bold())
                                 .lineLimit(1)
                         }
@@ -349,7 +380,7 @@ struct RouteOptionsPanel: View {
     }
     private var destinationName: String { nav.destination?.name ?? "Destination" }
     private var isSaved: Bool {
-        selectedRoute.map { saved.contains(route: $0, destinationName: destinationName, stopCount: nav.stops.count) } ?? false
+        selectedRoute.map { saved.contains(route: $0, destinationName: destinationName, waypointCount: nav.waypoints.count) } ?? false
     }
 
     var body: some View {
@@ -424,39 +455,51 @@ struct RouteOptionsPanel: View {
         }
     }
 
-    /// Stops on the way: add one, or reorder / remove them.
+    /// Stops and via points on the way: add a stop, or reorder / remove them.
     private var stopsBar: some View {
-        HStack(spacing: 8) {
-            if nav.stops.isEmpty {
-                Text("No stops").font(.subheadline).foregroundStyle(.secondary)
-            } else {
-                Button { showEditStops = true } label: {
-                    Label("\(nav.stops.count) stop\(nav.stops.count == 1 ? "" : "s")", systemImage: "mappin.and.ellipse")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                if nav.waypoints.isEmpty {
+                    Text("No stops").font(.subheadline).foregroundStyle(.secondary)
+                } else {
+                    Button { showEditStops = true } label: {
+                        Label(waypointSummary, systemImage: "mappin.and.ellipse")
+                            .font(.subheadline)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+                Button { showAddStop = true } label: {
+                    Label("Add stop", systemImage: "plus")
                         .font(.subheadline)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
-            Spacer()
-            Button { showAddStop = true } label: {
-                Label("Add stop", systemImage: "plus")
-                    .font(.subheadline)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            Text("Long-press the map to route through a point.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
+    }
+
+    private var waypointSummary: String {
+        var parts: [String] = []
+        if nav.stopCount > 0 { parts.append("\(nav.stopCount) stop\(nav.stopCount == 1 ? "" : "s")") }
+        if nav.viaCount > 0 { parts.append("\(nav.viaCount) via") }
+        return parts.joined(separator: " · ")
     }
 
     private func save() {
         guard let route = selectedRoute else { return }
         let trimmed = saveName.trimmingCharacters(in: .whitespacesAndNewlines)
         saved.add(SavedRoute(name: trimmed.isEmpty ? destinationName : trimmed,
-                             destinationName: destinationName, route: route, stops: nav.stops))
+                             destinationName: destinationName, route: route, waypoints: nav.waypoints))
         AppLog.log("Routes", "Saved route \"\(trimmed)\" via \(route.name)")
     }
 }
 
-/// Reorder (drag) and remove (swipe) the planned stops.
+/// Reorder (drag) and remove (swipe) the planned stops and via points.
 struct EditStopsView: View {
     @EnvironmentObject var nav: NavigationEngine
     @Environment(\.dismiss) private var dismiss
@@ -464,27 +507,31 @@ struct EditStopsView: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(Array(nav.stops.enumerated()), id: \.offset) { item in
+                ForEach(Array(nav.waypoints.enumerated()), id: \.element.id) { item in
                     Label {
-                        Text(item.element.name ?? "Stop \(item.offset + 1)")
+                        Text(item.element.name)
                     } icon: {
-                        Image(systemName: "\(item.offset + 1).circle.fill").foregroundStyle(.blue)
+                        if item.element.isVia {
+                            Image(systemName: "smallcircle.filled.circle").foregroundStyle(.orange)
+                        } else {
+                            Image(systemName: "\(nav.stopNumber(item.offset)).circle.fill").foregroundStyle(.blue)
+                        }
                     }
                 }
-                .onMove { nav.moveStops(from: $0, to: $1) }
-                .onDelete { nav.removeStops(at: $0) }
+                .onMove { nav.moveWaypoints(from: $0, to: $1) }
+                .onDelete { nav.removeWaypoints(at: $0) }
                 if let dest = nav.destination {
                     Label(dest.name ?? "Destination", systemImage: "flag.checkered")
                         .foregroundStyle(.secondary)
                 }
             }
             .environment(\.editMode, .constant(.active))
-            .navigationTitle("Stops")
+            .navigationTitle("Stops and via points")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
-            .onChange(of: nav.stops.count) { _, count in
+            .onChange(of: nav.waypoints.count) { _, count in
                 if count == 0 { dismiss() }
             }
         }

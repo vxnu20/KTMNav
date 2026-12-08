@@ -20,12 +20,15 @@ struct RouteTrack {
     let cumulative: [Double]
     let maneuvers: [Maneuver]
     let expectedTravelTime: TimeInterval
+    /// Distance along the route of each pending waypoint (keyed by its index in the trip).
+    let waypointAlong: [Int: Double]
 
     var total: Double { cumulative.last ?? 0 }
 
-    /// `legs` run from the rider to the destination. `stops` names the end of every
-    /// leg except the last (the intermediate stops, with their index in the trip).
-    init(legs: [MKRoute], stops: [(index: Int, name: String)], leftHandTraffic: Bool) {
+    /// `legs` run from the rider to the destination. `waypoints` describes the end of
+    /// every leg except the last: the trip's stops and via points, with their index in
+    /// the trip.
+    init(legs: [MKRoute], waypoints: [(index: Int, name: String, isVia: Bool)], leftHandTraffic: Bool) {
         // Apple's step semantics: a step's polyline is the stretch you ride BEFORE its
         // instruction, and the instruction ("Turn right onto X", "Arrive at the
         // destination") happens at the END of that polyline. Verified against MKDirections:
@@ -84,13 +87,24 @@ struct RouteTrack {
                 icon: ManeuverMapper.icon(instruction: text, turnAngle: angle, isFinal: isFinal, leftHandTraffic: leftHandTraffic)
             ))
         }
-        // One maneuver at the end of every intermediate leg: arriving at that stop.
-        for (l, stop) in zip(0..<max(lastLeg, 0), stops) where l < legEnd.count {
-            maneuvers.append(Maneuver(along: cum[min(legEnd[l], cum.count - 1)],
-                                      instruction: "Arrive at \(stop.name)",
-                                      road: stop.name,
-                                      icon: BccuProtocol.TurnIcon.end.rawValue,
-                                      stopIndex: stop.index))
+        // The end of every intermediate leg: arriving at a stop, or passing a via point.
+        var waypointAlong: [Int: Double] = [:]
+        for (l, wp) in zip(0..<max(lastLeg, 0), waypoints) where l < legEnd.count {
+            let along = cum[min(legEnd[l], cum.count - 1)]
+            waypointAlong[wp.index] = along
+            if !wp.isVia {
+                maneuvers.append(Maneuver(along: along,
+                                          instruction: "Arrive at \(wp.name)",
+                                          road: wp.name,
+                                          icon: BccuProtocol.TurnIcon.end.rawValue,
+                                          stopIndex: wp.index))
+            } else if let angle = Self.turnAngle(coords: coords, cumulative: cum, at: legEnd[l]), abs(angle) >= 30 {
+                // Apple routes each leg on its own and doesn't know which way the rider
+                // arrives, so a turn (or U-turn) at a via point has no instruction of its
+                // own. Announce it from the geometry.
+                let (text, icon) = Self.joinManeuver(angle: angle, leftHandTraffic: leftHandTraffic)
+                maneuvers.append(Maneuver(along: along, instruction: text, road: text, icon: icon))
+            }
         }
         maneuvers.sort { $0.along < $1.along }
         if maneuvers.last.map({ total - $0.along > 30 || $0.stopIndex != nil }) ?? true {
@@ -102,6 +116,19 @@ struct RouteTrack {
         self.cumulative = cum
         self.maneuvers = maneuvers
         self.expectedTravelTime = legs.reduce(0) { $0 + $1.expectedTravelTime }
+        self.waypointAlong = waypointAlong
+    }
+
+    /// Instruction and dash icon for a turn measured from the route geometry.
+    static func joinManeuver(angle: Double, leftHandTraffic: Bool) -> (String, UInt8) {
+        typealias Icon = BccuProtocol.TurnIcon
+        let side = angle > 0 ? "right" : "left"
+        switch abs(angle) {
+        case ..<45: return ("Bear \(side)", (angle > 0 ? Icon.lightRight : Icon.lightLeft).rawValue)
+        case ..<135: return ("Turn \(side)", (angle > 0 ? Icon.quiteRight : Icon.quiteLeft).rawValue)
+        case ..<165: return ("Sharp \(side)", (angle > 0 ? Icon.heavyRight : Icon.heavyLeft).rawValue)
+        default: return ("Make a U-turn", (leftHandTraffic ? Icon.uturnRight : Icon.uturnLeft).rawValue)
+        }
     }
 
     // MARK: Projection
