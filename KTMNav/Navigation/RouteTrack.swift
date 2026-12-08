@@ -26,15 +26,20 @@ struct RouteTrack {
     /// `legs` run from the rider to the destination. `stops` names the end of every
     /// leg except the last (the intermediate stops, with their index in the trip).
     init(legs: [MKRoute], stops: [(index: Int, name: String)], leftHandTraffic: Bool) {
-        struct StepStart {
-            let index: Int
+        // Apple's step semantics: a step's polyline is the stretch you ride BEFORE its
+        // instruction, and the instruction ("Turn right onto X", "Arrive at the
+        // destination") happens at the END of that polyline. Verified against MKDirections:
+        // the turn angle at a step's end matches its instruction; at its start it matches
+        // the previous step's. So each maneuver is placed at its step's end point.
+        struct StepEnd {
+            let index: Int       // coordinate index where the step ends (the maneuver point)
             let step: MKRoute.Step
             let leg: Int
             let firstInLeg: Bool
             let lastInLeg: Bool
         }
         var coords: [CLLocationCoordinate2D] = []
-        var stepStarts: [StepStart] = []
+        var stepEnds: [StepEnd] = []
         var legEnd: [Int] = []   // coordinate index where each leg ends
 
         for (l, leg) in legs.enumerated() {
@@ -42,15 +47,13 @@ struct RouteTrack {
             for (n, step) in steps.enumerated() {
                 let pts = step.polyline.coordinates
                 guard !pts.isEmpty else { continue }
-                var startIndex = coords.count
                 if let last = coords.last, let first = pts.first, Self.metres(last, first) < 0.5 {
-                    startIndex = coords.count - 1
                     coords.append(contentsOf: pts.dropFirst())
                 } else {
                     coords.append(contentsOf: pts)
                 }
-                stepStarts.append(StepStart(index: startIndex, step: step, leg: l,
-                                            firstInLeg: n == 0, lastInLeg: n == steps.count - 1))
+                stepEnds.append(StepEnd(index: coords.count - 1, step: step, leg: l,
+                                        firstInLeg: n == 0, lastInLeg: n == steps.count - 1))
             }
             legEnd.append(max(coords.count - 1, 0))
         }
@@ -65,17 +68,14 @@ struct RouteTrack {
         let lastLeg = legs.count - 1
 
         var maneuvers: [Maneuver] = []
-        for (n, entry) in stepStarts.enumerated() {
+        for entry in stepEnds {
             let text = entry.step.instructions.trimmingCharacters(in: .whitespaces)
             // A leg's first step is the departure ("" or "Proceed to ..."): not a maneuver to show.
-            if n == 0 || entry.firstInLeg { continue }
-            if text.isEmpty { continue }
+            if entry.firstInLeg || text.isEmpty { continue }
             let along = cum[min(entry.index, cum.count - 1)]
-            let legEndAlong = cum[min(legEnd[min(entry.leg, legEnd.count - 1)], cum.count - 1)]
-            let endsLeg = entry.lastInLeg && legEndAlong - along < 30
             // Apple's "arrive" step of an intermediate leg: replaced by the stop maneuver below.
-            if endsLeg && entry.leg < lastLeg { continue }
-            let isFinal = endsLeg && entry.leg == lastLeg
+            if entry.lastInLeg && entry.leg < lastLeg { continue }
+            let isFinal = entry.lastInLeg && entry.leg == lastLeg
             let angle = Self.turnAngle(coords: coords, cumulative: cum, at: entry.index)
             maneuvers.append(Maneuver(
                 along: along,
