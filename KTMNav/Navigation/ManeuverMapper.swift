@@ -27,7 +27,8 @@ enum ManeuverMapper {
             return Icon.roundabout(exit: exit, leftHandTraffic: leftHandTraffic)
         }
         if t.contains("u-turn") || t.contains("u turn") || t.contains("uturn") || t.contains("make a u") {
-            return (right ? Icon.uturnRight : Icon.uturnLeft).rawValue
+            // No side in the text ("Make a U-turn"): U-turn across the road, which is to the right in left-hand traffic.
+            return (right || (!left && leftHandTraffic) ? Icon.uturnRight : Icon.uturnLeft).rawValue
         }
         if (hasWord(t, "sharp") || hasWord(t, "hard")) && (left || right) {
             return (left ? Icon.heavyLeft : Icon.heavyRight).rawValue

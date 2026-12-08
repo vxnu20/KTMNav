@@ -66,7 +66,8 @@ Live Activity extension, so it uses two of the App IDs a free Apple ID can regis
 3. Accept the iOS pairing prompt, then confirm on the dash. The dash greets you with "Ready to Race?" (add your name
    in Settings › **Rider** to make it personal).
 4. Tap **Navigate**, search for a destination, add any stops, pick a route, and press **Start**.
-5. In left-hand-traffic countries (India, UK, …), turn on **Left-hand traffic roundabouts** in Settings.
+5. In left-hand-traffic countries (India, UK, …), turn on **Left-hand traffic** in Settings, so roundabout and
+   U-turn arrows point the right way.
 
 If something goes wrong, see Settings › Testing › **Connection Log** and use the share button to export it.
 

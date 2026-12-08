@@ -26,7 +26,7 @@ struct SettingsView: View {
                 } label: {
                     LabeledContent("Bike & Pairing", value: bike.displayName ?? (bike.savedBikeID == nil ? "Not paired" : "Saved"))
                 }
-                Toggle("Left-hand traffic roundabouts", isOn: $bike.leftHandTraffic)
+                Toggle("Left-hand traffic", isOn: $bike.leftHandTraffic)
             }
 
             Section {
